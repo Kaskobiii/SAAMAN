@@ -2,8 +2,46 @@
 #include "host_ui_occlusion.h"
 #include <iostream>
 #include <fstream>
+namespace {
+bool CheckRadarLayout(saaman::Host& host,HWND panel,RECT originalRadar){
+    // Moving onto a smaller display can change the visible radar bounds
+    // while the same AMAN frame and background connection stay alive.
+    const auto radarParent=GetParent(panel);
+    auto waitForPanel=[&](RECT expected){
+        for(int wait=0;wait<40;wait++){
+            RECT actual{};GetWindowRect(panel,&actual);
+            MapWindowPoints(HWND_DESKTOP,radarParent,reinterpret_cast<POINT*>(&actual),2);
+            if(host.IsVisible()&&EqualRect(&expected,&actual))return true;
+            Sleep(25);
+        }
+        return false;
+    };
+    constexpr UINT geometryFlags=SWP_NOZORDER|SWP_NOACTIVATE;
+    SetWindowPos(panel,nullptr,640,240,500,450,geometryFlags);
+    if(!waitForPanel({640,240,1140,690})){std::cerr<<"Could not position pane for radar resize test\n";return false;}
+    const RECT smallerRadar{15,20,615,520};
+    host.Attach(radarParent,smallerRadar);
+    if(!waitForPanel({115,70,615,520})){std::cerr<<"Smaller radar bounds kept the pane off screen\n";return false;}
+    SendMessageW(panel,WM_CLOSE,0,0);
+    SetWindowPos(panel,nullptr,640,240,750,650,geometryFlags);
+    host.Show();
+    if(!waitForPanel(smallerRadar)){std::cerr<<"Reopening did not refit an oversized off-screen pane\n";return false;}
+    SendMessageW(panel,WM_CLOSE,0,0);
+    host.ResetLayout();
+    if(!waitForPanel({100,45,610,515})||host.PanelHandle()!=panel){std::cerr<<"Reset did not reopen the existing pane with its default bounds\n";return false;}
+    host.Attach(radarParent,originalRadar);
+    return true;
+}
+}
 int wmain(int argc,wchar_t** argv){
-    if(argc!=2&&argc!=3)return 2;
+    if(argc<2||argc>4)return 2;
+    bool sdk=false,layoutOnly=false;
+    for(int i=2;i<argc;i++){
+        const std::wstring option=argv[i];
+        if(option==L"--sdk")sdk=true;
+        else if(option==L"--layout-only")layoutOnly=true;
+        else return 2;
+    }
     GUITHREADINFO radarCapture{sizeof(GUITHREADINFO)};radarCapture.hwndCapture=GetDesktopWindow();
     if(saaman::HostMenuState(radarCapture)){std::cerr<<"Ordinary radar mouse capture suppressed AMAN\n";return 1;}
     for(const DWORD flags:{GUI_INMENUMODE,GUI_POPUPMENUMODE,GUI_SYSTEMMENUMODE}){
@@ -11,7 +49,7 @@ int wmain(int argc,wchar_t** argv){
     }
     const auto folder=std::filesystem::absolute(argv[1]);std::filesystem::create_directories(folder);
     const auto started=std::filesystem::file_time_type::clock::now();
-    auto context=std::make_shared<saaman::Context>(folder);context->test=true;context->sdkSurfaces=argc==3&&std::wstring(argv[2])==L"--sdk";context->shared=false;context->profile=folder/L"webview-profile";
+    auto context=std::make_shared<saaman::Context>(folder);context->test=true;context->sdkSurfaces=sdk;context->shared=false;context->profile=folder/L"webview-profile";
     const auto now=saaman::Now();context->telemetry={{"source","SAAMAN_NATIVE_TEST"},{"timestamp",now},{"flights",saaman::Json::array({{
         {"callsign","SAAMAN_TEST"},{"aircraft","A320"},{"wake","M"},{"departure","EKCH"},{"arrival","ESSA"},{"runway","19R"},
         {"route",saaman::Json::array({{{"name","ELTOK"},{"seconds",600},{"latitude",60.0},{"longitude",16.8}}})},
@@ -34,6 +72,11 @@ int wmain(int argc,wchar_t** argv){
             RECT backgroundArea{};GetClientRect(GetParent(backgroundPanel),&backgroundArea);host.Attach(GetParent(backgroundPanel),backgroundArea);host.Pulse();host.Show();
             for(int wait=0;wait<20&&!host.IsVisible();wait++)Sleep(50);
             if(!host.IsVisible()||host.PanelHandle()!=backgroundPanel){std::cerr<<"Opening AMAN did not reuse its background connection\n";return 1;}
+            if(layoutOnly){
+                if(!CheckRadarLayout(host,backgroundPanel,backgroundArea))return 1;
+                std::cout<<"Native AMAN radar shrink, reopen, and layout reset passed\n";
+                return 0;
+            }
             saaman::Json operations;
             for(int wait=0;wait<250;wait++){std::ifstream file(folder/L"operations-ui.json");if(file){try{file>>operations;if(operations.contains("ok"))break;}catch(...){}}Sleep(100);}
             if(!operations.value("ok",false)){std::cerr<<"AMAN operations UI failed: "<<operations.dump()<<"\n";return 1;}
@@ -125,6 +168,9 @@ int wmain(int argc,wchar_t** argv){
             host.Toggle();for(int wait=0;wait<20&&host.IsVisible();wait++)Sleep(50);if(host.IsVisible()){std::cerr<<"Launcher toggle did not hide panel\n";return 1;}
             host.Toggle();for(int wait=0;wait<20&&!host.IsVisible();wait++)Sleep(50);if(!host.IsVisible()){std::cerr<<"Launcher toggle did not reopen panel\n";return 1;}
             SendMessageW(panel,WM_CLOSE,0,0);if(host.IsVisible()){std::cerr<<"Panel close box did not hide panel\n";return 1;}host.Show();
+
+            if(!CheckRadarLayout(host,panel,backgroundArea))return 1;
+
             long long before=0;{std::lock_guard lock(context->mutex);before=context->plan["snapshot"].value("timestamp",0LL);context->telemetry["timestamp"]=saaman::Now();}
             host.Hide();host.Pulse();bool advanced=false;
             for(int tick=0;tick<30;tick++){Sleep(100);std::lock_guard lock(context->mutex);if(context->plan["snapshot"].value("timestamp",0LL)>before){advanced=true;break;}}

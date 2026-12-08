@@ -55,7 +55,8 @@ export function predictLanding(p:TelemetryFlight,config:EngineConfig,baseMinutes
  const progress=planningRouteProgress(p,{point:sameDirect?p.direct!:'',returning:directClearance?.returning})
  p=progress?.flight??p
  const result=(value:LandingPrediction):LandingPrediction=>({...value,directClearance, ...(progress?{routeProgress:{index:progress.index,consumedDirect:progress.consumedDirect}}:{})})
- const index=p.route.findIndex(point=>point.name===`SA${p.runway}`),point=p.route[index]
+ const activeDirect=p.direct?p.route.findIndex(q=>q.name===p.direct&&q.seconds>=0):-1
+ const index=p.route.findIndex((q,i)=>q.name===`SA${p.runway}`&&Number.isFinite(q.seconds)&&q.seconds>=0&&i>=activeDirect),point=p.route[index]
  const threshold=p.threshold??STAR_RUNWAYS[p.runway]
  const rawThreshold=point&&Number.isFinite(point.seconds)&&point.seconds>=0
  const rawSeconds=Math.max(0,rawThreshold?point.seconds:p.landingSeconds)
@@ -111,8 +112,7 @@ export function predictLanding(p:TelemetryFlight,config:EngineConfig,baseMinutes
  let distance:number|undefined
  if(alignedApproach)distance=Math.max(0,relative!.along)
  if(distance===undefined&&positionFresh&&rawThreshold&&index>=0){
-  const direct=p.direct?p.route.findIndex(q=>q.name===p.direct&&q.seconds>=0):-1
-  const remaining=p.route.slice(0,index+1).filter((q,i)=>q.seconds>=0&&(direct<0||i>=direct))
+  const remaining=p.route.slice(Math.max(0,activeDirect),index+1).filter(q=>q.seconds>=0)
   if(remaining.length&&remaining.at(-1)===point&&remaining.every(positioned)){
    let prior=p;distance=0
    for(const q of remaining){distance+=distanceNm(prior as any,q as any);prior=q as any}

@@ -92,6 +92,7 @@ public:
         if(!command)return false;
         const std::string text(command);
         if(text==".saaman"||text==".saaman open"){host->Show();return true;}
+        if(text==".saaman reset"){host->ResetLayout();return true;}
         if(text==".saaman supervisor"||text==".saaman supervision"){host->Show(true);return true;}
         if(text==".saaman hide"){host->Hide();return true;}
         if(text==".saaman runways"){

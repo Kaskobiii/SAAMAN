@@ -19,7 +19,7 @@ function setup(extensions=false){
         if(path==='/aman/capabilities'){if(!extensions)error('Not found',404);return {runwayHandover:1,essaPriority:1}}
         assert.match(path,/^\/aman\/sweatbox1\/ESSA(?:\/(?:poll|command|leave))?$/)
         if(failure==='offline')error('Disconnected',503)
-        if(method==='GET'){if(!sequence||now-sequence.saamanRelay.publishedAt>=30000)error('Not found',404);return copy(sequence)}
+        if(method==='GET'){if(!sequence||now-(sequence.saamanRelay?.publishedAt??now)>=30000)error('Not found',404);return copy(sequence)}
         const call=body.callsign
         if(path.endsWith('/leave')){preferred.delete(call);if(owner===call)owner='';return 'ok'}
         if(path.endsWith('/command')){if(!alive())error('No sequencer',503);const id=++next;commands.push({id,from:call,cmd:copy(body.cmd),...(body.takeSequencer?{takeSequencer:true}:{})});if(failure==='command'){failure='';error('Response lost',503)}return {id}}
@@ -44,11 +44,11 @@ function setup(extensions=false){
         return {version}
     }
     const client=(instanceId,call,cid,initialRunways={arrivals:['ESSA/01R'],departures:['ESSA/01L']},runways,connectionType=1)=>{
-        let activeRunways=initialRunways
+        let activeRunways=initialRunways,flights=[{callsign:'SAS123',aircraft:'A320',wake:'M',departure:'EKCH',arrival:'ESSA',runway:'01R',route:[{name:'ELTOK',seconds:800}],landingSeconds:1400,distanceNm:100,groundspeed:250,altitude:15000}]
         const options={network:'sweatbox1',session:'ignored-exercise',channel:'ignored-channel',instanceId}
         const legacy=new LegacyRelay({network:'sweatbox1',instanceId,send,callsign:()=>call,cid:()=>cid,supervisor:async(cs,claimed)=>claimed===1396125,now:()=>now,requestId:()=>`relay-${++serial}`})
-        const relay=new SharedRelay(options,{send:(method,path,body)=>legacy.send(method,path,body),cid:()=>cid,now:()=>now,requestId:()=>`request-${++serial}`,telemetry:async()=>({source:call,connected:true,connectionType,simulation:true,timestamp:now,activeRunways,runways,flights:[{callsign:'SAS123',aircraft:'A320',wake:'M',departure:'EKCH',arrival:'ESSA',runway:'01R',route:[{name:'ELTOK',seconds:800}],landingSeconds:1400,distanceNm:100,groundspeed:250,altitude:15000}]})})
-        return {relay,legacy,options,setRunways:value=>activeRunways=value,setCallsign:value=>call=value,setConnectionType:value=>connectionType=value}
+        const relay=new SharedRelay(options,{send:(method,path,body)=>legacy.send(method,path,body),setProducerInputs:inputs=>legacy.setProducerInputs(inputs),cid:()=>cid,now:()=>now,requestId:()=>`request-${++serial}`,telemetry:async()=>({source:call,connected:true,connectionType,simulation:true,timestamp:now,activeRunways,runways,flights})})
+        return {relay,legacy,options,setRunways:value=>activeRunways=value,setCallsign:value=>call=value,setConnectionType:value=>connectionType=value,setFlights:value=>flights=value}
     }
     return {client,requests,advance:ms=>now+=ms,failure:value=>failure=value,reset:()=>{sequence=null;owner='';version=0;commands=[];results.clear()},state:()=>copy({sequence,commands,version,owner}),foreign:()=>{sequence={data:{icao:'ESSA'},sequence:[]};version=1}}
 }
@@ -62,6 +62,50 @@ test('priority handover preserves the published runway plan instead of reseeding
  try{await fmp.relay.edit(base.revision,base.edits,{...base.config,active:['ESSA/19L'],departureRunway:'ESSA/19R'},true)}finally{clearInterval(drive)}
  assert.equal(f.state().owner,'ESSA_E_APP');assert.deepEqual((await east.relay.tick()).config.active,['ESSA/19L'])
  assert.ok(f.requests.some(r=>r.path.endsWith('/command')&&r.body.takeSequencer===true))
+})
+
+test('a priority position follows through local runway and track startup, then takes over a fresh room',async()=>{
+ const f=setup(true),fmp=f.client('fmp','ESSA_FMP',null)
+ const east=f.client('east','ESSA_E_APP',null,{arrivals:[],departures:[]})
+ const arrivals=Array.from({length:8},(_,i)=>({callsign:`SAS${100+i}`,aircraft:'A320',wake:'M',departure:'EKCH',
+   arrival:'ESSA',runway:'01R',route:[{name:'ELTOK',seconds:800+i*100}],landingSeconds:1400+i*100,distanceNm:100,groundspeed:250,altitude:15000}))
+ fmp.setFlights(arrivals);east.setFlights(arrivals.slice(0,4))
+ const initial=await fmp.relay.tick()
+ assert.equal(initial.snapshot.flights.length,8)
+ for(let elapsed=0;elapsed<87000;elapsed+=6000){
+  if(elapsed){f.advance(6000);await fmp.relay.tick()}
+  const sent=f.requests.length,waiting=await east.relay.tick()
+  assert.equal(waiting.relayRole,'editor');assert.equal(waiting.snapshot.source,'ESSA_FMP')
+  assert.equal(waiting.snapshot.flights.length,8)
+  assert.match(waiting.sequencerWarning,/active ESSA arrival and departure/)
+  assert.ok(f.requests.slice(sent).every(r=>r.method==='GET'))
+  assert.equal(f.state().owner,'ESSA_FMP')
+ }
+ east.setRunways({arrivals:['ESSA/19L'],departures:['ESSA/19R']})
+ const narrow=await east.relay.tick()
+ assert.match(narrow.sequencerWarning,/track coverage .*4\/8/)
+ assert.equal(f.state().owner,'ESSA_FMP')
+ east.setFlights(arrivals.slice(0,7))
+ const taken=await east.relay.tick()
+ assert.equal(taken.relayRole,'sequencer');assert.equal(taken.epoch,initial.epoch)
+ assert.equal(taken.snapshot.source,'ESSA_E_APP');assert.equal(taken.sequencerWarning,'')
+ assert.deepEqual(taken.config.active,['ESSA/01R']);assert.equal(taken.config.departureRunway,'ESSA/01L')
+ assert.equal(taken.snapshot.flights.length,7)
+ assert.equal(taken.snapshot.flights[0].firstSeen,initial.snapshot.flights[0].firstSeen)
+ // Once established, a one-off empty runways packet does not cause an election.
+ east.setRunways({arrivals:[],departures:[]});f.advance(2000)
+ assert.equal((await east.relay.tick()).relayRole,'sequencer');assert.equal(f.state().owner,'ESSA_E_APP')
+})
+
+test('an unready editor can apply runway settings without claiming the sequencer',async()=>{
+ const f=setup(true),fmp=f.client('fmp','ESSA_FMP',null),east=f.client('east','ESSA_E_APP',null,{arrivals:[],departures:[]})
+ await fmp.relay.tick();const base=await east.relay.tick()
+ const drive=setInterval(()=>void fmp.relay.tick().catch(()=>{}),20)
+ try{
+  const applied=await east.relay.edit(base.revision,base.edits,{...base.config,active:['ESSA/19L'],departureRunway:'ESSA/19R'},true)
+  assert.deepEqual(applied.config.active,['ESSA/19L']);assert.equal(f.state().owner,'ESSA_FMP')
+  assert.ok(f.requests.filter(r=>r.path.endsWith('/command')).every(r=>r.body.takeSequencer!==true))
+ }finally{clearInterval(drive)}
 })
 
 test('explicit runway Apply transfers between peers after acknowledgement; stale local flags cannot undo it',async()=>{

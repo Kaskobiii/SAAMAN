@@ -115,7 +115,7 @@ export async function installNativeTransport(){
         }
         const now=()=>sharedClock!.now()
         const legacy=info.authProvider==='vatiris-callsign'?new LegacyRelay({network:info.relay.network,instanceId:info.instanceId,editorOnly:info.browser===true,send,now,elapsed:elapsedNow,callsign:()=>relayAuth().callsign||'',cid:()=>relayAuth().cid,supervisor:(callsign,cid)=>relayAuth().supervisor?.(callsign,cid)??Promise.resolve(false)}):null
-        relay=new SharedRelay({...info.relay,instanceId:info.instanceId},{editorOnly:info.browser===true,cid:()=>relayAuth().cid,telemetry:()=>nativeRequest('telemetry:get'),now,wallNow:Date.now,elapsed:elapsedNow,serverClockReady:()=>sharedClock!.synchronized,compactPublication:()=>info.authProvider==='keys'&&relayAuth().compactPublication===true,send:(method,path,body)=>legacy?legacy.send(method,path,body):send(method,path,body)})
+        relay=new SharedRelay({...info.relay,instanceId:info.instanceId},{editorOnly:info.browser===true,cid:()=>relayAuth().cid,telemetry:()=>nativeRequest('telemetry:get'),now,wallNow:Date.now,elapsed:elapsedNow,serverClockReady:()=>sharedClock!.synchronized,compactPublication:()=>info.authProvider==='keys'&&relayAuth().compactPublication===true,setProducerInputs:legacy?inputs=>legacy.setProducerInputs(inputs):undefined,send:(method,path,body)=>legacy?legacy.send(method,path,body):send(method,path,body)})
         if(info.view==='aman'){
             let running=false
             const refresh=async()=>{

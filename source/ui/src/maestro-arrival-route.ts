@@ -30,7 +30,10 @@ export function observedFeeder(p:TelemetryFlight,old:EngineFlight|undefined,now:
  const fresh=(p.positionAgeSeconds??0)<=15
  const passed=old?.bufferedFeederVerified&&old.passedFeeder||fresh&&crossed
  const rawIndex=p.route.findIndex(point=>point.name===name),directIndex=p.direct?p.route.findIndex(point=>point.name===p.direct):-1
- const bypassed=directIndex>=0&&(rawIndex<0||directIndex>rawIndex)||!!raw&&raw.seconds<0&&!passed
+ // EuroScope can restore the old STAR as soon as a heading replaces the
+ // direct. Only a fresh track back toward the fix restores its crossing ETA.
+ const restoredStar=old?.feederGuidanceBypassed&&!!raw&&raw.seconds>=0&&(p.assignedHeading??0)>0
+ const bypassed=restoredStar||directIndex>=0&&(rawIndex<0||directIndex>rawIndex)||!!raw&&raw.seconds<0&&!passed
  if(!passed&&(bypassed||!raw)){
   if(fresh&&positioned(p)&&positioned(fix)&&p.groundspeed>=60&&Number.isFinite(p.heading)){
    const toFix=localPosition(fix as any,p as any),h=p.heading!*Math.PI/180

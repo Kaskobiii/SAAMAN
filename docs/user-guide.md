@@ -50,15 +50,15 @@ The red horizontal line marks **NOW**; later times appear above it. Use the left
 
 Labels show the scheduled minute and callsign, with delay information. Runway view also shows aircraft type and wake turbulence category; ACC view omits these. **TTL / L** means time to lose; **TTG / G** means time to gain. The **Information** window shows the detailed times, including seconds, and the remaining route.
 
-If an aircraft bypasses its feeder fix, the current feeder ETA is shown as **—**. The assigned feeder time and existing instruction remain until you change the sequence or Recompute.
+If an aircraft takes a shortcut that bypasses its feeder, **Information** shows **—** for the current feeder ETA and AMAN clears the gain or lose instruction. The assigned feeder time (**STA-FF**) remains available as a reference until the aircraft crosses or passes abeam of the feeder. The live landing ETA follows the updated route or observed track.
 
-| Callsign colour | State |
-| --- | --- |
-| Blue | Unstable |
-| Green | Stable |
-| White | Superstable |
-| Turquoise | Frozen |
-| Pink | Landed |
+| State | Callsign colour | When it applies by default |
+| --- | --- | --- |
+| Unstable | Blue | Provisional sequence. New tracks normally have an initial 60-second observation period. |
+| Stable | Green | Within 15 minutes of the feeder after the initial observation period. |
+| Superstable | White | Within 4 minutes of the feeder or after verified feeder passage or TMA entry. |
+| Frozen | Turquoise | About 3 minutes 30 seconds before landing, when the estimate and assigned slot are both within that window. |
+| Landed | Pink | Landing confirmed. |
 
 Submenus and dialogs can be moved outside AMAN by dragging their title bars.
 
@@ -78,7 +78,7 @@ The callsign menu provides the main actions:
 - **De-sequence:** temporarily take an aircraft out of the sequence. Use **Desequenced** to select it and **Resume** when ready.
 - **Missed approach:** mark a go-around. Use **Missed Approach** to manage the affected aircraft and place it back when appropriate.
 - **Mark landed:** correct an aircraft that has landed but remains active in the sequence.
-- **Recompute:** deliberately refresh the aircraft's accepted planning data. Coordinate its use when it could change the shared sequence.
+- **Recompute:** refresh the aircraft's accepted planning data. Use it if a confirmed shortcut or approach change has updated the live ETA but the assigned slot still needs adjusting. Coordinate its use when it could change the shared sequence.
 - **Remove:** remove the aircraft from AMAN.
 
 Drag across an empty timeline area to select several aircraft for the available group actions. Clear an individual selection with **Escape** first, or hold **Shift** while starting the selection box. Aircraft manually added without a flight plan can be moved both earlier and later; the new time is retained. A live flight replaces and retires its manual placeholder. An unused reservation expires after its latest assigned time has passed; add it again if needed. Use the shared sequence together with normal controller coordination.
@@ -86,6 +86,8 @@ Drag across an empty timeline area to select several aircraft for the available 
 ## 6. Rates, runways and gaps
 
 Click the runway configuration box to change arrival/departure configuration. **Sync EuroScope** fills in EuroScope's current ESSA ARR and DEP selections. Changing either runway preselects a suggested rate, which you can adjust before pressing **Apply**. Click the rate box to change an arrival rate, from **6 to 60 aircraft per hour**. Use **Apply now** or choose a future application time and press **Apply**. Check any planned change shown in the header.
+
+The rate sets the minimum interval between scheduled runway threshold crossings. At 38 aircraft/hour, that is 95 seconds. AMAN uses the larger of that interval and the applicable ICAO wake-turbulence interval for each pair.
 
 Suggested rates use the arrival/departure pair:
 
@@ -98,7 +100,7 @@ Suggested rates use the arrival/departure pair:
 | 01R / 08 | 4.0 NM |
 | 26 / 01L | 5.0 NM |
 
-Distance suggestions use the arrival runway's wind-adjusted landing speed. The selected interval remains fixed after Apply.
+The displayed NM and distance-based suggestions use a 140 kt reference speed by default, adjusted for headwind or tailwind on the arrival runway. The selected interval remains fixed after **Apply**. Each aircraft's landing ETA uses its remaining route or track distance and, where available, aircraft-type performance speeds. On established short final, it uses observed groundspeed.
 
 In Runway view, right-click an empty timeline area and select **Insert closure** or **Insert gap**. You can also insert either before or after an aircraft from its callsign menu. Click the block to edit its start and duration or remove it; drag the body to move it, or an edge to adjust its length.
 
@@ -123,6 +125,7 @@ Click **Coordinations** and choose one of the listed messages. Incoming messages
 ## 8. If something looks wrong
 
 - Open **Errors** to read the diagnostic message.
+- If AMAN moves off-screen after switching monitors, enter `.saaman reset` to bring the pane back into view.
 - If configuration is waiting, check that ESSA has both ARR and DEP selected. `.saaman runways` shows what the plugin detected.
 - If shared data is stale or edits are unavailable, check your EuroScope connection, callsign, selected network and backend address. Avoid making repeated edits while an earlier change is awaiting confirmation.
 - `.saaman status` shows connection information. When reporting a problem, include the plugin version, callsign, network, action taken and diagnostic text.

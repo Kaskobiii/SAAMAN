@@ -18,11 +18,11 @@ AMAN accounts for **wind** in its predictions and **wake-turbulence categories**
 
 | Phase | Meaning |
 |---|---|
-| Unstable | Provisional order and times; change as estimates update. |
-| Stable | Accepted sequence; earlier new arrivals or manual edits can change the order. |
-| Superstable | Near the feeder or inside TMA; the accepted sequence is protected from automatic reordering. |
-| Frozen | Close to landing; the assigned slot is protected. |
-| Landed | Landing confirmed; retained briefly as history. |
+| Unstable | Provisional order and times. New tracks normally get 60 seconds of observation. |
+| Stable | Within 15 minutes of the feeder. Earlier new arrivals or manual edits can still change the order. |
+| Superstable | Within 4 minutes of the feeder or after verified feeder passage or TMA entry. The accepted order is protected from automatic reordering. |
+| Frozen | About 3 minutes 30 seconds before landing, when both ETA and STA are within that window. The assigned slot is protected. |
+| Landed | Landing confirmed. |
 
 ## ACC: gain and lose time
 
@@ -46,7 +46,9 @@ Set **TopSky HOLD** at the feeder. Monitor the instruction, leave towards TMA at
 
 ![Runway 19L landing order with SAS123 followed by RYR782](images/app-sequence-example.png)
 
-AMAN calculates a suggested sequence using the remaining flight distance along each aircraft’s STAR. **The landing sequence remains your responsibility.** Use **Runway** to manage it: **click two aircraft to swap**, or **drag** one to the insertion arrow.
+AMAN suggests a landing sequence from the remaining STAR or approach distance. It uses aircraft-type performance speeds where available and observed groundspeed on short final. **The landing sequence remains your responsibility.** In **Runway**, click two aircraft to swap them or drag one to the insertion arrow.
+
+After a direct to base or final, check the live landing ETA in **Information**. Once AMAN detects that the aircraft will bypass the feeder, it clears the gain or lose instruction. **STA-FF** remains available for reference until the aircraft crosses or passes abeam. Use **Recompute** if the updated estimate still needs to be reflected in the assigned slot.
 
 ## Advanced
 
@@ -60,7 +62,7 @@ Click the arrival/departure runway box in the header. **Sync EuroScope** fills i
 
 **Rate configuration**
 
-Click the rate box in the header. Adjust the arrival-rate slider; the box shows aircraft per hour, seconds and NM. Choose the application time and press **Apply**. This changes the shared plan.
+Click the rate box in the header, adjust the arrival-rate slider, choose when the change takes effect and press **Apply**. The rate sets the minimum time between scheduled runway threshold crossings. AMAN uses a larger interval where required by ICAO wake spacing. The displayed NM uses a 140 kt reference speed adjusted for runway wind.
 
 **Traffic modes**
 

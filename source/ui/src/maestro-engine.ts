@@ -127,7 +127,7 @@ export function appendAutomaticCorrection(events:AutomaticCorrection[],event:Aut
     events.push(event)
     if(events.length>50)events.splice(0,events.length-50)
 }
-interface RouteTimingPair {eta:number;etaFf:number;rawEta?:number;rawEtaFf?:number}
+interface RouteTimingPair {eta:number;etaFf:number;rawEta?:number;rawEtaFf?:number;feederUnavailable?:boolean}
 interface RouteTimingGuard {
     trusted?:RouteTimingPair
     episode?:{id:string;signature:string;since:number;candidateSince?:number;candidateEta?:number;candidateEtaFf?:number;lastSample?:string;samples:number;retainedNotified?:boolean}
@@ -147,12 +147,13 @@ interface RouteTimingGuardResult {
 }
 function guardRouteTiming(p:TelemetryFlight,old:EngineFlight|undefined,pair:RouteTimingPair,method:LandingPrediction['method']|undefined,now:number,
     options:{reset:boolean;transition:boolean;held:boolean;holding:boolean;available:boolean;enabled:boolean;checkFeeder:boolean;feederEvidence:boolean}):RouteTimingGuardResult{
-    const valid=(v:RouteTimingPair|undefined)=>!!v&&Number.isFinite(v.eta)&&Number.isFinite(v.etaFf)&&v.etaFf<=v.eta
+    const valid=(v:RouteTimingPair|undefined)=>!!v&&Number.isFinite(v.eta)&&Number.isFinite(v.etaFf)&&(v.feederUnavailable===true||v.etaFf<=v.eta)
     const legacy=old?.issue===ROUTE_JUMP_ISSUE
     const identity=old?.arrival===p.arrival&&old.departure===p.departure
     const retained=identity?old?.routeTimingGuard:undefined
     const seed=old&&identity?{eta:legacy?old.lastTrustedEta:old.liveBufferedEta??old.lastTrustedEta??old.eta,
-        etaFf:old.liveBufferedEtaFf??old.etaFf,rawEta:old.liveEuroscopeEta,rawEtaFf:old.liveEuroscopeEtaFf}:undefined
+        etaFf:old.liveBufferedEtaFf??old.etaFf,rawEta:old.liveEuroscopeEta,rawEtaFf:old.liveEuroscopeEtaFf,
+        ...(old.feederEtaAvailable===false?{feederUnavailable:true}:{})}:undefined
     let trusted=valid(retained?.trusted)?{...retained!.trusted!}:valid(seed)?seed!:undefined
     const fresh=(p.positionAgeSeconds??0)<=15&&p.groundspeed>=60&&p.speedDataValid!==false&&options.available&&valid(pair)
     if(!options.enabled)return {quarantined:false,pair,legacyCleared:false,accepted:false}
@@ -169,7 +170,7 @@ function guardRouteTiming(p:TelemetryFlight,old:EngineFlight|undefined,pair:Rout
     // A positionless source may legitimately replace a coarse route estimate
     // with its first usable one. Keep the existing late-FLEG protection there.
     const landingJump=landingShift>LANDING_TIMING_JUMP_MS||positioned&&landingShift<-LANDING_TIMING_JUMP_MS
-    const feederJump=positioned&&options.checkFeeder&&!options.holding&&Math.abs(feederShift)>FEEDER_TIMING_JUMP_MS&&
+    const feederJump=positioned&&options.checkFeeder&&!trusted?.feederUnavailable&&!options.holding&&Math.abs(feederShift)>FEEDER_TIMING_JUMP_MS&&
         Math.abs(feederShift-landingShift)>FEEDER_TIMING_JUMP_MS
     const jump=landingJump||feederJump
     if(options.transition&&fresh&&!options.held){
@@ -973,6 +974,9 @@ export function runEngine(input: Telemetry, config: EngineConfig, edits: Record<
         if(manualPlan?.error)prediction={...prediction,error:manualPlan.error}
         const resetProfileFeeder=profileSelectionChanged&&!old?.passedFeeder
         const feederObservation=manualPlan?.observation??(bufferMode?observedFeeder(p,resumed||requeued||resetProfileFeeder?undefined:old,now,config,resumed||requeued||resetProfileFeeder?undefined:feederMemory):undefined)
+        const bypassedFeeder=bufferMode&&e.etaFfOverride===undefined&&
+            (feederObservation?.source==='bypassed'||!!old?.feederGuidanceBypassed&&old.ff===feederObservation?.feeder&&!resumed&&!requeued&&
+                (feederObservation?.passed||feederObservation?.available===false))
         if(feederObservation)prediction={...prediction,feeder:feederObservation.feeder,feederSeconds:feederObservation.seconds,passedFeeder:feederObservation.passed}
         const modelFeederSeconds=prediction.feederSeconds??p.route.find(r=>r.seconds>=0&&FEEDERS.some(g=>g.airport===p.arrival&&(g.fixes as readonly string[]).includes(r.name)))?.seconds??prediction.seconds-(config.defaultFeederMinutes??15)*60
         const manualFeederShift=e.etaFfOverride!==undefined&&!prediction.passedFeeder&&!old?.passedFeeder?e.etaFfOverride-(now+ms(modelFeederSeconds)):0
@@ -1051,6 +1055,8 @@ export function runEngine(input: Telemetry, config: EngineConfig, edits: Record<
         const timingTransition=!!confirmedRunwayChange||!!profileHandover?.ready||confirmedDirect||headingClearance||
             !!landingPrediction?.establishedFinal&&!old?.landingPrediction?.establishedFinal||
             !!old?.trafficRouteOverride&&!trafficRouteOverride&&trafficNeutralPrediction?.method==='aircraft-profile'
+        const feederTiming={etaFf:liveBufferedEtaFf??e.etaFfOverride??now+ms(modelFeederSeconds),rawEtaFf:liveEuroscopeEtaFf,
+            ...(e.etaFfOverride===undefined&&feederObservation?.available===false?{feederUnavailable:true}:{})}
         // A workbook path assumption must not conceal a discontinuity in the
         // actual retained route. Keep its independent trusted neutral reference.
         const neutralOld=automaticTraffic&&old&&(old.trafficNeutralEta!==undefined||!old.trafficProfile)?{
@@ -1059,7 +1065,7 @@ export function runEngine(input: Telemetry, config: EngineConfig, edits: Record<
             liveBufferedEta:old.trafficNeutralEta??old.liveBufferedEta,lastTrustedEta:old.trafficNeutralEta??old.lastTrustedEta,
             eta:old.trafficNeutralEta??old.eta}:undefined
         const neutralGuard=automaticTraffic&&trafficNeutralPrediction?guardRouteTiming({...p,runway:runway.split('/')[1]},neutralOld,
-            {eta:now+ms(trafficNeutralPrediction.seconds),etaFf:liveBufferedEtaFf??e.etaFfOverride??now+ms(modelFeederSeconds),rawEta:liveEuroscopeEta,rawEtaFf:liveEuroscopeEtaFf},trafficNeutralPrediction.method,now,
+            {eta:now+ms(trafficNeutralPrediction.seconds),rawEta:liveEuroscopeEta,...feederTiming},trafficNeutralPrediction.method,now,
             {enabled:!manualCalls.has(p.callsign)&&bufferMode&&!manualPlan?.landing&&!profileBlocked&&!recoveryContext,
                 reset:recompute||!old?.euroscopeBaseline||resumed||requeued||old?.state===4||e.mode!==undefined&&e.mode!=='sequenced',
                 transition:timingTransition,held:!!motion?.held,holding:!!p.topskyHoldingPoint,available:usableArrival,checkFeeder,feederEvidence}):undefined
@@ -1069,7 +1075,7 @@ export function runEngine(input: Telemetry, config: EngineConfig, edits: Record<
             liveBufferedEta=now+ms(landingPrediction.seconds);selectedBufferMinutes=landingPrediction.correctionSeconds/60
         }
         let routeGuard=guardRouteTiming({...p,runway:runway.split('/')[1]},old,
-            {eta:liveBufferedEta??now+ms(prediction.seconds)+manualFeederShift,etaFf:liveBufferedEtaFf??e.etaFfOverride??now+ms(modelFeederSeconds),rawEta:liveEuroscopeEta,rawEtaFf:liveEuroscopeEtaFf},landingPrediction?.method,now,
+            {eta:liveBufferedEta??now+ms(prediction.seconds)+manualFeederShift,rawEta:liveEuroscopeEta,...feederTiming},landingPrediction?.method,now,
             {enabled:!manualCalls.has(p.callsign)&&(bufferMode||prediction.source==='route'||old?.issue===ROUTE_JUMP_ISSUE),
                 reset:!!trafficProfile&&!!old?.trafficProfile&&trafficProfile.mode!==old.trafficProfile.mode||recompute||bufferMode&&!old?.euroscopeBaseline||resumed||requeued||recoveryContext||old?.state===4||e.mode!==undefined&&e.mode!=='sequenced',
                 transition:timingTransition||!!neutralGuard?.accepted&&!!trafficRouteOverride,held:!!motion?.held,holding:!!p.topskyHoldingPoint,
@@ -1104,7 +1110,7 @@ export function runEngine(input: Telemetry, config: EngineConfig, edits: Record<
         const feederPoint = prediction.feederSeconds!==undefined?(prediction.passedFeeder?undefined:{name:prediction.feeder!,seconds:prediction.feederSeconds}):group && p.route.find(r => group.fixes.some(f => f === r.name) && r.seconds >= 0)
         const feederHolding=feederObservation?.source==='holding'
         const retainedEntry=!feederHolding&&!!old?.passedFeeder&&(!bufferMode||old.bufferedFeederVerified)&&!requeued&&!resumed&&(prediction.feeder?old.ff===prediction.feeder:old.feederId===group?.id)
-        const localTma=!feederHolding&&(!manualProfile||!!prediction.passedFeeder)&&bufferMode&&p.arrival==='ESSA'&&(recompute||old?.tmaEntryAccepted||!prediction.feeder&&p.departure==='ESSB')&&
+        const localTma=!bypassedFeeder&&!feederHolding&&(!manualProfile||!!prediction.passedFeeder)&&bufferMode&&p.arrival==='ESSA'&&(recompute||old?.tmaEntryAccepted||!prediction.feeder&&p.departure==='ESSB')&&
             (p.positionAgeSeconds??0)<=15&&p.groundspeed>=60&&p.altitude>=350&&p.altitude<=12000&&
             !!threshold&&Number.isFinite(p.latitude)&&Number.isFinite(p.longitude)&&distanceNm(p as GeoPoint,threshold)<25&&
             !!landingPrediction&&Number.isFinite(landingPrediction.seconds)&&landingPrediction.seconds>0&&usableEuroScope&&!waitingRecovery
@@ -1268,8 +1274,7 @@ export function runEngine(input: Telemetry, config: EngineConfig, edits: Record<
         // A skipped fix has no remaining feeder instruction. Remember that
         // separately from passage so a subsequent heading cannot restore it.
         // A usable crossing estimate or explicit override can restore guidance.
-        emitted.feederGuidanceBypassed=bufferMode&&e.etaFfOverride===undefined&&
-            (feederObservation?.source==='bypassed'||!!old?.feederGuidanceBypassed&&old.ff===emitted.ff&&!resumed&&!requeued&&(passed||feederObservation?.available===false))
+        emitted.feederGuidanceBypassed=!!bypassedFeeder&&emitted.ff===feederObservation?.feeder
         const currentFeederGuidance=knownInstructionFeeder(emitted)&&emitted.feederEtaAvailable!==false&&emitted.landingEtaAvailable!==false&&
             !emitted.lost&&!emitted.issue&&emitted.speedDataValid!==false&&!motion?.held&&!routeGuard.quarantined&&Number.isFinite(emitted.etaFf)
         const retainedFeederGuidance=!!old&&old.arrival===emitted.arrival&&old.departure===emitted.departure&&old.ff===emitted.ff&&
@@ -1335,7 +1340,9 @@ export function runEngine(input: Telemetry, config: EngineConfig, edits: Record<
     for (const runway of [...new Set([...currentConfig.active,...(config.pending?.active || []),...flights.filter(f=>f.secondaryRunwayAccepted||f.runwayTransition?.pending).map(f=>`${f.arrival}/${f.runway}`)])]) {
         const queue = flights.filter(f => (f.landingEtaAvailable!==false||f.recoveryManualSlot)&&!f.lost && !f.issue && f.mode === 'sequenced' && f.state !== 4 &&
             (edits[f.callsign]?.runway || `${f.arrival}/${f.runway}`) === runway)
-        const fixed = queue.filter(f => (f.state >= 1 || f.runwayTransition || !!f.motionTiming?.held&&oldByCallsign.has(f.callsign) || edits[f.callsign]?.order!==undefined || oldByCallsign.get(f.callsign)?.mode==='sequenced'&&(oldByCallsign.get(f.callsign)?.state??0)>=1) && f.order !== Number.MAX_SAFE_INTEGER).sort((a, b) => a.order - b.order)
+        // A controller edit writes ranks for the whole queue. Only the rows
+        // explicitly placed by that edit remain fixed on subsequent updates.
+        const fixed = queue.filter(f => (f.state >= 1 || f.runwayTransition || !!f.motionTiming?.held&&oldByCallsign.has(f.callsign) || explicitOrder(edits[f.callsign]) || freshOrder(f.callsign) || oldByCallsign.get(f.callsign)?.mode==='sequenced'&&(oldByCallsign.get(f.callsign)?.state??0)>=1) && f.order !== Number.MAX_SAFE_INTEGER).sort((a, b) => a.order - b.order)
         // Some aircraft confirm before their peers. Preserve the cohort's
         // relative order even if a partial queue has already renumbered them.
         const cohorts=new Map<string,number[]>()
@@ -1347,14 +1354,19 @@ export function runEngine(input: Telemetry, config: EngineConfig, edits: Record<
         const moving = sequenceCandidates(queue.filter(f => !fixed.includes(f)))
         const provisionalCohorts=new Map<string,EngineFlight>()
         for (const f of moving) {
-            // Ordinary newly captured flights cannot displace an established superstable/frozen group.
-            let index = fixed.findIndex(p => (edits[p.callsign]?.target??p.eta) > f.eta)
+            const old=oldByCallsign.get(f.callsign)
+            // The provisional ETA may still be based on the original capture.
+            // Compare a new flight against accepted Stable slots so a later
+            // arrival cannot jump ahead of the established bank.
+            let index = fixed.findIndex(p => {
+                const acceptedSlot=!old&&p.state>=1?oldByCallsign.get(p.callsign)?.sta:undefined
+                return (edits[p.callsign]?.target??acceptedSlot??p.eta)>f.eta
+            })
             if (index < 0) index = fixed.length
             if(f.distanceProfile&&!f.passedFeeder){
                 const preceding=fixed.reduce((boundary,p,i)=>p.ff===f.ff&&!p.passedFeeder&&edits[p.callsign]?.requeueAt===undefined&&p.etaFf<=f.etaFf?i+1:boundary,0)
                 index=Math.max(index,preceding)
             }
-            const old=oldByCallsign.get(f.callsign)
             const explicit=old?.mode==='sequenced' && (edits[f.callsign]?.recomputeAt||0)>(old?.recomputedAt||0)
             const missed=old?.mode==='missed'
             if(old?.state===0 && !explicit && old.mode==='sequenced'){
@@ -1694,7 +1706,7 @@ export function runEngine(input: Telemetry, config: EngineConfig, edits: Record<
             const leaderReplanned=!!last&&oldLeader?.callsign===last.callsign&&last.tmaAssignment?.at===now&&Math.abs(last.sta-oldLeader.sta)>1000
             const inconsistentHistory=!!old?.guidance&&Math.abs(old.guidance.scheduled-(old.passedFeeder?old.sta:old.staFf))>1000
             const targetRemoved=retiredTargets.has(f.callsign)||old?.appliedTarget!==undefined&&edits[f.callsign]?.target===undefined
-            const releaseUpstream=!f.routeTimingQuarantined&&!f.motionTiming?.held&&!f.topskyHoldingPoint&&f.feederObservationSource!=='holding'&&!recomputing.size&&!freshOrderEdit&&f.state<=1&&!f.passedFeeder&&!!old&&old.delay>0&&old.mode==='sequenced'&&
+            const releaseUpstream=!f.feederGuidanceBypassed&&!f.routeTimingQuarantined&&!f.motionTiming?.held&&!f.topskyHoldingPoint&&f.feederObservationSource!=='holding'&&!recomputing.size&&!freshOrderEdit&&f.state<=1&&!f.passedFeeder&&!!old&&old.delay>0&&old.mode==='sequenced'&&
                 edits[f.callsign]?.target===undefined&&edits[f.callsign]?.etaFfOverride===undefined&&!explicitOrder(edits[f.callsign])&&
                 !selectedClosure&&!f.slotBefore&&!f.slotAfter&&!f.missedRecovery&&(f.liveBufferedEta??f.eta)<old.sta-1000
             // An automatic Stable arrival has no delivery work to retain
@@ -1791,6 +1803,9 @@ export function runEngine(input: Telemetry, config: EngineConfig, edits: Record<
             f.spacingConflict=!!last && f.sta<last.sta+gap-1
             f.staFf = f.passedFeeder ? old?.staFf ?? f.etaFf : (f.distanceProfile||config.timingModel==='euroscope-buffer'&&feederScheduled(f)||releaseUpstream||releaseStableForecast||corrected.has(f.callsign)) ? f.sta-transfer : old && old.state>=1 && f.state>=1 && !recomputed && !nonClosurePlanChanged ? old.staFf+(f.sta-old.sta) : f.sta - transfer
             if(holdTma&&old&&!f.passedFeeder)f.staFf=old.staFf+(f.sta-old.sta)+(!old.euroscopeBaseline?.feederBuffered&&f.euroscopeBaseline?.feederBuffered?ms((f.euroscopeBaseline.feederBufferMinutes??f.euroscopeBaseline.bufferMinutes)*60):0)
+            // Until abeam, the last actual feeder slot is a reference. Moving
+            // the runway slot cannot retime a fix this flight will not cross.
+            if(f.feederGuidanceBypassed&&old?.ff===f.ff)f.staFf=old.staFf
             if(f.distanceProfile&&!f.passedFeeder)feederLeaders.set(f.ff,f)
             if(feederScheduled(f)){const reservations=entryReservations.get(f.ff)??[];const index=reservations.findIndex(p=>p.callsign===f.callsign);if(index>=0)reservations.splice(index,1);reservations.push(f);entryReservations.set(f.ff,reservations)}
             if(old?.automaticGainSeconds&&f.sta<f.eta&&f.state<=1&&!f.passedFeeder)f.automaticGainSeconds=(f.eta-f.sta)/1000
@@ -1932,15 +1947,17 @@ export function runEngine(input: Telemetry, config: EngineConfig, edits: Record<
                 if(accepted>0)f.delay=Math.min(accepted,Math.max(0,currentWork))
                 else if(f.delay<0&&currentWork>=0)f.delay=currentWork
             }
+            if(f.feederGuidanceBypassed&&recomputed)f.delay=0
             if(f.landingEtaAvailable===false){f.delay=0;f.totalDelay=0;f.runwayDelay=0}
-            f.maximumDelayExceeded=!f.passedFeeder&&edits[f.callsign]?.maximumDelayMinutes!==undefined&&f.delay>edits[f.callsign].maximumDelayMinutes!*60
+            f.maximumDelayExceeded=!f.passedFeeder&&!f.feederGuidanceBypassed&&edits[f.callsign]?.maximumDelayMinutes!==undefined&&f.delay>edits[f.callsign].maximumDelayMinutes!*60
             f.planningDelaySeconds=f.delay
             if(!f.spacingActive&&edits[f.callsign]?.target===undefined)f.delay=0
             f.separation=last?{leader:last.callsign,wakeNm:wakeDistanceNm(last.wake,f.wake),wakeSeconds:wakeInterval(last.wake,f.wake,runway,arrivalConfig),rateSeconds:acceptedRate,scheduledSeconds:(f.sta-last.sta)/1000}:undefined
             const constraints:string[]=[]
             if(edits[f.callsign]?.order!==undefined)constraints.push('controller sequence order')
             if(holdTma)constraints.push('accepted TMA assignment; Recompute refreshes time')
-            if(f.feederEtaAvailable===false&&f.feederGuidanceAvailable!==false)constraints.push('feeder bypassed or crossing ETA unavailable; previous instruction retained')
+            if(f.feederGuidanceBypassed)constraints.push('feeder bypassed; retain the assigned time as a reference until abeam')
+            else if(f.feederEtaAvailable===false&&f.feederGuidanceAvailable!==false)constraints.push('crossing ETA unavailable; previous instruction retained')
             if(corrected.has(f.callsign))constraints.push('automatic order reconciled after sustained trajectory inversion')
             if(confirmedLater&&releaseStableForecast)constraints.push('upstream slot updated from sustained flight timing')
             if(unsupportedGain)constraints.push('requested gain exceeds current capability estimate; controller review required')
@@ -1955,7 +1972,13 @@ export function runEngine(input: Telemetry, config: EngineConfig, edits: Record<
             if(f.automaticGainSeconds)constraints.push('feasible gain to relieve following aircraft')
             const guidanceReference=f.state>=2&&f.trajectory?f.planningEta!:f.eta
             if(f.state===3&&f.sta<guidanceReference-30000)constraints.push('frozen target earlier than current prediction; controller review required')
-            f.guidance={point:f.passedFeeder?'runway threshold':f.ff,predicted:f.passedFeeder?f.liveBufferedEta??f.eta:f.etaFf,scheduled:f.passedFeeder?f.sta:f.staFf,reference:holdTma&&edits[f.callsign]?.target===undefined?(f.passedFeeder?f.sta:f.staFf)-ms(f.delay):f.passedFeeder?guidanceReference:guidanceReference-(f.eta-f.etaFf),instructionSeconds:f.delay,policy:holdTma?'accepted allocation; live prediction observational':f.state>=2&&f.trajectory?'filtered trajectory reference':tmaProtected?'accepted instruction policy':'current trajectory',constraints,earliestPlanningTime:f.eta-ms(f.gainCapacitySeconds??0),validUntil:now+15000,absorption:f.delay<0?{mode:'gain'}:f.delay===0?{mode:'none'}:f.delay<=150?{mode:'speed-or-vectors',maxIas:250}:{mode:'holding',maxIas:230}}
+            const expiredGain=expiredAutomaticFeederGain(f)
+            if(expiredGain){
+                f.line0Suppressed=true
+                constraints.push('automatic gain suppressed after scheduled feeder crossing time')
+            }
+            const instruction=expiredGain||f.feederGuidanceBypassed?0:f.delay
+            f.guidance={point:f.passedFeeder?'runway threshold':f.ff,predicted:f.passedFeeder?f.liveBufferedEta??f.eta:f.etaFf,scheduled:f.passedFeeder?f.sta:f.staFf,reference:holdTma&&edits[f.callsign]?.target===undefined?(f.passedFeeder?f.sta:f.staFf)-ms(f.delay):f.passedFeeder?guidanceReference:guidanceReference-(f.eta-f.etaFf),instructionSeconds:instruction,policy:holdTma?'accepted allocation; live prediction observational':f.state>=2&&f.trajectory?'filtered trajectory reference':tmaProtected?'accepted instruction policy':'current trajectory',constraints,earliestPlanningTime:f.eta-ms(f.gainCapacitySeconds??0),validUntil:now+15000,absorption:instruction<0?{mode:'gain'}:instruction===0?{mode:'none'}:instruction<=150?{mode:'speed-or-vectors',maxIas:250}:{mode:'holding',maxIas:230}}
             f.totalDelay = Math.round((f.staFf - f.etaFf) / 1000)
             if(f.passedFeeder&&f.guidance){f.guidance.instructionSeconds=0;f.guidance.policy='TMA sequence only';f.guidance.absorption={mode:'none'}}
             else if(f.feederGuidanceAvailable===false&&f.guidance){f.guidance.instructionSeconds=0;f.guidance.absorption={mode:'none'}}
@@ -1997,7 +2020,17 @@ function credibleFeederInstruction(f:EngineFlight){
     const baseline=f.euroscopeBaseline
     return !!baseline&&Number.isFinite(baseline.etaFf)&&Number.isFinite(baseline.at)&&baseline.etaFf>baseline.at+1
 }
-export function controllerInstructionSeconds(f:EngineFlight){return f.passedFeeder||!credibleFeederInstruction(f)?0:f.delay}
+/** Preserve the allocation and its discrepancy when the crossing can no longer be gained. */
+export function expiredAutomaticFeederGain(f:EngineFlight){
+    return !f.passedFeeder&&f.delay<0&&f.appliedTarget===undefined&&f.staFf<=f.lastSeen
+}
+export function controllerInstructionSeconds(f:EngineFlight){return f.passedFeeder||f.feederGuidanceBypassed||expiredAutomaticFeederGain(f)||!credibleFeederInstruction(f)?0:f.delay}
+export function showsAccFeederTime(f:EngineFlight){return !f.feederGuidanceBypassed||!f.passedFeeder&&f.feederGuidanceAvailable===true}
+export function controllerLandingEta(f:EngineFlight){
+    const activeDirect=!!f.direct&&f.landingPrediction?.directClearance?.point===f.direct
+    const observedShortcut=f.feederGuidanceBypassed||activeDirect||f.landingPrediction?.method==='vector-position'
+    return observedShortcut?f.liveBufferedEta??f.eta:f.eta
+}
 export function euroscopeInstruction(f:EngineFlight){return f.landingEtaAvailable===false||f.line0Suppressed||f.state===4?0:controllerInstructionSeconds(f)}
 export function displayedInstructionSeconds(seconds:number){return (seconds<0?-Math.ceil(Math.abs(seconds)/60):Math.floor(seconds/60))*60}
 export function delayLabel(seconds: number) {
@@ -2028,7 +2061,7 @@ export function toJuhaSequence(snapshot: EngineSnapshot, config: EngineConfig, e
 export function toTopSkySequence(snapshot:EngineSnapshot,config:EngineConfig,edits:Record<string,FlightEdit>){
     // TopSky may display a numeric zero as G00. Omit obsolete feeder rows from
     // the complete local replacement message; keep shared sequence data intact.
-    return toJuhaSequence({...snapshot,flights:snapshot.flights.filter(f=>!f.passedFeeder&&!f.line0Suppressed&&f.state!==4)},config,edits)
+    return toJuhaSequence({...snapshot,flights:snapshot.flights.filter(f=>!f.passedFeeder&&!f.line0Suppressed&&!expiredAutomaticFeederGain(f)&&f.state!==4)},config,edits)
 }
 
 

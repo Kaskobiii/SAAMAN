@@ -13,7 +13,8 @@ import {publicationAge} from './shared-clock'
 export interface RelayOptions { network:'live'|'sweatbox1'|'sweatbox2';session:string;channel:string;instanceId:string }
 type Plan = {epoch:string;revision:number;revisionGeneration?:string;config:EngineConfig;edits:Record<string,FlightEdit>;snapshot:EngineSnapshot|null;masterCid:number|null;relayRole:string;stale:boolean;sequencerWarning?:string;recordingContext?:RecordingContext}
 type Send = (method:string,path:string,body?:any)=>Promise<any>
-export interface RelayDependencies {send:Send;telemetry:()=>Promise<any>;cid:()=>number|null;compactPublication?:()=>boolean;editorOnly?:boolean;now?:()=>number;elapsed?:()=>number;wallNow?:()=>number;serverClockReady?:()=>boolean;requestId?:()=>string}
+export interface ProducerInputs { arrival?:string; departure?:string; observed:ReadonlySet<string> }
+export interface RelayDependencies {send:Send;telemetry:()=>Promise<any>;cid:()=>number|null;compactPublication?:()=>boolean;editorOnly?:boolean;now?:()=>number;elapsed?:()=>number;wallNow?:()=>number;serverClockReady?:()=>boolean;requestId?:()=>string;setProducerInputs?:(inputs:ProducerInputs)=>void}
 const copy=<T>(v:T):T=>structuredClone(v)
 const canonical=(v:any):string=>JSON.stringify(v===undefined?null:v)
 const ops=(config:EngineConfig)=>Object.fromEntries(OPERATIONAL_KEYS.filter(k=>config[k]!==undefined).map(k=>[k,config[k]]))
@@ -22,6 +23,32 @@ function configuration(operational:any,settings:any){
     return mergeSharedSettings(validateConfig({...copy(DEFAULT_CONFIG),...allowed}),settings||{})
 }
 function fail(message:string,status=409):never{throw Object.assign(new Error(message),{status})}
+
+function producerInputs(telemetry:Telemetry):ProducerInputs {
+    const firstEssa=(runways?:string[])=>runways?.find(r=>r.startsWith('ESSA/')&&RUNWAYS.includes(r))
+    return {
+        arrival:firstEssa(telemetry.activeRunways?.arrivals),
+        departure:firstEssa(telemetry.activeRunways?.departures),
+        observed:new Set([
+            ...telemetry.flights.filter(f=>f.arrival==='ESSA'&&(f.positionAgeSeconds??0)<=15).map(f=>f.callsign),
+            ...telemetry.terminatedCallsigns??[],
+        ]),
+    }
+}
+
+export function producerWaitReason(inputs:ProducerInputs,snapshot?:EngineSnapshot|null){
+    if(!inputs.arrival||!inputs.departure)
+        return `Waiting for active ESSA arrival and departure runways in EuroScope (ARR: ${inputs.arrival?.split('/')[1]||'not detected'}; DEP: ${inputs.departure?.split('/')[1]||'not detected'})`
+    if(!Array.isArray(snapshot?.observedCallsigns)||!Array.isArray(snapshot.flights))return
+    const observed=new Set(snapshot.observedCallsigns)
+    // Compare genuine nearby live arrivals. Losing much of the active bank
+    // at once is a coverage change, not ordinary track churn.
+    const active=snapshot.flights.filter(f=>observed.has(f.callsign)&&f.arrival==='ESSA'&&f.mode==='sequenced'&&
+        f.state<4&&!f.lost&&!f.issue&&!f.missedRecovery&&f.sta>=snapshot.timestamp-30000&&f.sta<=snapshot.timestamp+45*60000)
+    const missing=active.filter(f=>!inputs.observed.has(f.callsign)).length
+    if(missing>Math.max(1,Math.floor(active.length/3)))
+        return `Waiting for ESSA track coverage in EuroScope (${active.length-missing}/${active.length} active arrivals visible)`
+}
 
 // Shared backend transport. Aircraft timing always runs in the DLL's embedded engine.
 export class SharedRelay {
@@ -135,6 +162,7 @@ export class SharedRelay {
         if(proxy!==this.proxy)this.pendingPublish=null
         this.proxy=proxy
         if(isTowerCallsign(callsign)){this.pendingCommand=null;this.pendingPublish=null}
+        this.deps.setProducerInputs?.(producerInputs(t))
         return {telemetry:t,age,capturedAt}
     }
     private normalizeTelemetry({telemetry,age,capturedAt}:Awaited<ReturnType<SharedRelay['telemetry']>>):Telemetry{
@@ -188,10 +216,14 @@ export class SharedRelay {
             await this.pollRoom(true)
             if(this.plan.relayRole!=='sequencer')return
         }
+        if(this.plan.snapshot&&this.plan.snapshot.source!==telemetry.source){
+            const age=this.knownAge()??this.now()-this.lastUpdated
+            const wait=producerWaitReason(producerInputs(telemetry),!this.plan.stale&&age>=0&&age<30000?this.plan.snapshot:null)
+            if(wait){this.plan.sequencerWarning=wait;return}
+        }
         if(this.initializeRunways){
-            const firstEssa=(runways:unknown)=>Array.isArray(runways)?runways.find(r=>typeof r==='string'&&r.startsWith('ESSA/')&&RUNWAYS.includes(r)):undefined
-            const active=firstEssa(telemetry.activeRunways?.arrivals),departureRunway=firstEssa(telemetry.activeRunways?.departures)
-            if(!active||!departureRunway)fail(`Waiting for active ESSA arrival and departure runways in EuroScope (ARR: ${active?.split('/')[1]||'not detected'}; DEP: ${departureRunway?.split('/')[1]||'not detected'})`,503)
+            const inputs=producerInputs(telemetry),active=inputs.arrival,departureRunway=inputs.departure
+            if(!active||!departureRunway)fail(producerWaitReason(inputs)!,503)
             const seeded={...this.plan.config,active:[active],departureRunway}
             // An expired runway change restored from the room must not undo
             // the current EuroScope selection on the first calculation.

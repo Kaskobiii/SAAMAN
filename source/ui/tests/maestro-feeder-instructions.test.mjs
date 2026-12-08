@@ -1,6 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {DEFAULT_CONFIG,runEngine,controllerInstructionSeconds,euroscopeInstruction,delayLabel,toTopSkySequence} from '../src/maestro-engine.ts'
+import {DEFAULT_CONFIG,runEngine,controllerInstructionSeconds,euroscopeInstruction,delayLabel,toJuhaSequence,toTopSkySequence} from '../src/maestro-engine.ts'
+import {observeSnapshot} from '../src/maestro-supervision.ts'
 
 const now=Date.UTC(2026,9,25,19,19,33)
 const config=()=>({...structuredClone(DEFAULT_CONFIG),unstableSeconds:0,minimumNewSeconds:0,active:['ESSA/19L'],departureRunway:'ESSA/19R'})
@@ -116,4 +117,38 @@ test('a free arrival gains no lose instruction when the feeder buffer changes at
   s=runEngine(packet(elapsed,p),c,{},JSON.parse(JSON.stringify(s)));const f=one(s)
   assert.equal(f.state,2);assert.equal(f.sta,old.sta);assert.equal(f.delay,0);assert.equal(controllerInstructionSeconds(f),0)
  }
+})
+
+test('a gain expires once its automatic feeder slot has passed without changing the assigned times',()=>{
+ const c=config(),p={...plane,landingSeconds:1800,route:[{name:'ELTOK',seconds:600}]}
+ let snapshot=runEngine(packet(0,p),c,{})
+ const initial=one(snapshot),elapsed=(initial.staFf-now)/1000
+ assert.equal(initial.state,1)
+ snapshot=runEngine(packet(60,p),c,{},snapshot)
+ const future=one(snapshot)
+ assert.ok(future.delay<0&&future.staFf>future.lastSeen)
+ assert.equal(controllerInstructionSeconds(future),future.delay)
+ assert.equal(euroscopeInstruction(future),future.delay)
+ assert.equal(future.guidance.instructionSeconds,future.delay)
+ for(let seconds=120;seconds<elapsed;seconds+=60)snapshot=runEngine(packet(seconds,p),c,{},snapshot)
+ const previous=snapshot
+ snapshot=runEngine(packet(elapsed+1,p),c,{},snapshot)
+ const past=one(snapshot)
+ assert.equal(past.passedFeeder,false)
+ assert.equal(past.sta,initial.sta)
+ assert.equal(past.staFf,initial.staFf)
+ assert.ok(past.delay<0&&past.staFf<past.lastSeen)
+ assert.equal(controllerInstructionSeconds(past),0)
+ assert.equal(euroscopeInstruction(past),0)
+ assert.equal(past.guidance.scheduled,past.staFf)
+ assert.equal(past.guidance.instructionSeconds,0)
+ assert.equal(past.guidance.absorption.mode,'none')
+ assert.equal(past.line0Suppressed,true)
+ const [shared]=toJuhaSequence(snapshot,c,{}).sequence
+ assert.equal(shared.sta_ff,Math.round(past.staFf/1000))
+ assert.equal(shared.ttlttg_ff,0)
+ assert.equal(toTopSkySequence(snapshot,c,{}).sequence.length,0)
+ assert.equal(observeSnapshot(previous,snapshot).find(e=>e.kind==='Instruction').detail,`${one(previous).delay}s → 0s (positive = lose)`)
+ assert.equal(controllerInstructionSeconds({...past,delay:120}),120)
+ assert.equal(controllerInstructionSeconds({...past,appliedTarget:past.sta}),past.delay)
 })

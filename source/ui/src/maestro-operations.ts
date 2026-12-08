@@ -1,4 +1,4 @@
-import {FEEDERS,delayLabel,validateEdits,wakeInterval,effectiveConfig,type EngineSnapshot,type EngineFlight,type FlightEdit,type EngineConfig} from './maestro-engine'
+import {FEEDERS,delayLabel,validateEdits,wakeInterval,effectiveConfig,controllerLandingEta,type EngineSnapshot,type EngineFlight,type FlightEdit,type EngineConfig} from './maestro-engine'
 import {distanceNm,STAR_PROFILES,STAR_RUNWAYS,starTravelSeconds} from './maestro-star-prediction'
 import {recoveryIafOptions,type RecoveryEntry} from './maestro-recovery'
 
@@ -135,6 +135,7 @@ export function informationRoute(f:EngineFlight,now:number){
  if(!points.some(p=>p.name===f.arrival))points.push({name:f.arrival,seconds:0})
  if(f.landingEtaAvailable===false)return points.map(p=>({name:p.name,time:NaN}))
  if(f.euroscopeBaseline){
+  const landingEta=controllerLandingEta(f)
   // Route-point observations use distance / current GS, independently of the
   // buffered landing forecast and the protected feeder allocation.
   const at=Number.isFinite(f.lastSeen)?f.lastSeen:now,fresh=now-at<=15000&&(f.positionAgeSeconds??0)<=15
@@ -142,7 +143,7 @@ export function informationRoute(f:EngineFlight,now:number){
   const directIndex=f.direct?f.route.findIndex(point=>point.name===f.direct):-1
   const vectoring=(f.assignedHeading??0)>0||f.vectorDetection==='heading'||f.vectorDetection==='off-route'
   return points.map(p=>{
-   if(p.name===f.arrival)return {name:p.name,time:f.eta}
+   if(p.name===f.arrival)return {name:p.name,time:landingEta}
    const routeIndex=f.route.findIndex(point=>point.name===p.name),observed=f.route[routeIndex]
    // Retain accepted route names, but do not forecast a return to skipped points.
    // A heading clearance has no known path back to the STAR.
@@ -150,11 +151,11 @@ export function informationRoute(f:EngineFlight,now:number){
    if(known&&Number.isFinite(p.latitude)&&Number.isFinite(p.longitude)){
     distance+=distanceNm(prior as any,p as any);prior={latitude:p.latitude,longitude:p.longitude}
     const time=at+distance/f.groundspeed*3600000
-    return {name:p.name,time:time<=f.eta?time:NaN}
+    return {name:p.name,time:time<=landingEta?time:NaN}
    }
    known=false
    const time=fresh&&Number.isFinite(observed.seconds)?at+observed.seconds*1000:NaN
-   return {name:p.name,time:time<=f.eta?time:NaN}
+   return {name:p.name,time:time<=landingEta?time:NaN}
   })
  }
  const first=points[0],initialLeg=f.passedFeeder&&first&&Number.isFinite(f.latitude)&&Number.isFinite(first.latitude)?distanceNm(f as any,first as any):0

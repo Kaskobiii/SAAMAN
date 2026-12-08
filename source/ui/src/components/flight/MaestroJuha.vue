@@ -14,7 +14,7 @@ import {runwaySelections} from '@/maestro-runway-sync'
 import {suggestedRunwayRate} from '@/maestro-runway-rate'
 import {configureRelayAuth,leaveSharedRoom,suspendSharedRoom} from '@/native-transport'
 import {sharedSettings} from '@/maestro-settings'
-import {feederCoverage,type ControllerPresence} from '@/maestro-feeder-coverage'
+import {ESSA_FEEDERS,feederCoverage,feederDisplay,type ControllerPresence,type EssaFeeder,type FeederDisplayOverrides} from '@/maestro-feeder-coverage'
 import {saveConnectionSettings} from '@/maestro-connection'
 import {isTowerCallsign} from '@/callsign-identity'
 import {elapsedNow,operationNow} from '@/shared-clock'
@@ -22,7 +22,7 @@ import {elapsedNow,operationNow} from '@/shared-clock'
 import {STAR_PROFILES,STAR_SOURCE} from '@/maestro-star-prediction'
 import {recoveryIafOptions,type RecoveryEntry} from '@/maestro-recovery'
 import { useAuthStore, backendBaseUrl } from '@/stores/auth'
-import { DEFAULT_CONFIG, RUNWAYS, STATE_NAMES, STATE_COLORS, delayLabel, runEngine, toTopSkySequence, effectiveConfig, rateDistanceNm, validateLockedEdits, windConfig, reorderEdits, retimeEdits, dragChangesTime, euroscopeInstruction, controllerInstructionSeconds,
+import { DEFAULT_CONFIG, RUNWAYS, STATE_NAMES, STATE_COLORS, delayLabel, runEngine, toTopSkySequence, effectiveConfig, rateDistanceNm, validateLockedEdits, windConfig, reorderEdits, retimeEdits, dragChangesTime, euroscopeInstruction, controllerInstructionSeconds, controllerLandingEta, showsAccFeederTime,
     reconcileRunwayAssignments, type EngineConfig, type EngineSnapshot, type EngineFlight, type FlightEdit, type Telemetry } from '@/maestro-engine'
 const auth = useAuthStore()
 const nativeInfo=(window as any).__SAAMAN_HOST__
@@ -264,13 +264,23 @@ function trafficMode(runway:string){return config.value.automaticTrafficModes!==
 const rateHeaderRunways=computed(()=>{const runways=[...currentConfig.value.active];if(nextRate.value&&!runways.includes(nextRate.value.runway))runways.push(nextRate.value.runway);if(config.value.automaticTrafficModes!==false)for(const f of sequenced.value){const runway=`${f.arrival}/${f.runway}`;if(f.arrival==='ESSA'&&sequence.value?.trafficModes?.[runway]&&!runways.includes(runway))runways.push(runway)}return runways})
 const trafficModeLabel=(mode:string)=>mode==='medium'?'MED':mode.toUpperCase()
 function trafficModeTitle(runway:string){const mode=trafficMode(runway);return mode?`${mode.mode} traffic · ${mode.count15} arrivals in busiest 15 min of next 30 min · ${Math.round(mode.utilization15*100)}% capacity`:''}
-const entryPoints=['NILUG','ELTOK','VACRA','XILAN']
+const entryPoints=ESSA_FEEDERS
 const displayRunways=computed(()=>[...new Set([...currentConfig.value.active,currentConfig.value.departureRunway,...(nextConfiguration.value?.active??[]),nextConfiguration.value?.departureRunway,
     ...all.value.filter(f=>(f.runwayTransition?.pending||f.secondaryRunwayAccepted)&&f.mode==='sequenced'&&f.state!==4&&!f.issue&&!f.lost).map(f=>`${f.arrival}/${f.runway}`)].filter((r):r is string=>!!r))])
-const feederSelection=ref<string[]>(entryPoints.slice())
 const localCoverage=ref<{own:ControllerPresence;controllers:ControllerPresence[]}>({own:{callsign:''},controllers:[]})
 const coverage=computed(()=>feederCoverage(localCoverage.value.own,localCoverage.value.controllers))
-const feederOptions=computed(()=>coverage.value.detected?coverage.value.feeders:entryPoints)
+const overridesByPosition=reactive<Partial<Record<string,FeederDisplayOverrides>>>({})
+const feederPosition=computed(()=>coverage.value.position||'local')
+const feederOverrides=computed(()=>overridesByPosition[feederPosition.value])
+const feederVisibility=computed(()=>feederDisplay(coverage.value,feederOverrides.value))
+const feederOptions=computed(()=>feederVisibility.value.options)
+const feederSelection=computed(()=>feederVisibility.value.selected)
+function showFeeder(feeder:EssaFeeder,visible:boolean){
+    overridesByPosition[feederPosition.value]={...feederOverrides.value,[feeder]:visible}
+}
+function restoreAutomaticFeeders(){
+    delete overridesByPosition[feederPosition.value]
+}
 let coveragePolling=false
 async function refreshCoverage(){
     if(coveragePolling||demo.value)return
@@ -279,8 +289,7 @@ async function refreshCoverage(){
     catch{localCoverage.value={own:{callsign:''},controllers:[]}}
     finally{coveragePolling=false}
 }
-watch(()=>JSON.stringify([coverage.value.view,coverage.value.feeders]),()=>{
-    feederSelection.value=[...feederOptions.value]
+watch(()=>JSON.stringify([coverage.value.view,feederSelection.value]),()=>{
     if(coverage.value.view===null&&view.value==='ACC')void changeView('Runway')
     void nextTick(()=>{horizontalPosition.value=Math.min(horizontalPosition.value,horizontalMax.value);scrollHorizontal()})
 },{immediate:true})
@@ -311,7 +320,7 @@ function nativeCoordinationAck(event:Event){
 }
 function closeCoordinationPopup(){if(!localPreview)void nativeRequest('host:coordination',{message:null}).catch(()=>{})}
 
-const visibleFlights = computed(() => all.value.filter(f=>(f.landingEtaAvailable!==false||f.recoveryManualSlot)&&!f.issue&&!f.lost&&f.mode==='sequenced'&&(view.value!=='Runway'||displayRunways.value.includes(rwy(f)))&&(view.value!=='ACC'||feederSelection.value.includes(f.ff))))
+const visibleFlights = computed(() => all.value.filter(f=>(f.landingEtaAvailable!==false||f.recoveryManualSlot)&&!f.issue&&!f.lost&&f.mode==='sequenced'&&(view.value!=='Runway'||displayRunways.value.includes(rwy(f)))&&(view.value!=='ACC'||feederSelection.value.includes(f.ff)&&showsAccFeederTime(f))))
 watch([view,clockOffset,horizontalPosition],clearRadarHover)
 watch(visibleFlights,()=>{
     const f=visibleFlights.value.find(f=>f.callsign===radarHovered.value)
@@ -345,7 +354,7 @@ function rwy(f: EngineFlight) { return `${f.arrival}/${f.runway}` }
 function groupOf(f: EngineFlight) { return view.value === 'Runway' ? groups.value.find(g=>g.runways.includes(rwy(f)))?.id : groups.value.find(g=>g.fixes.includes(f.ff))?.id || 'OTHER' }
 function rightSide(f:EngineFlight) { const group=groups.value.find(g=>g.id===groupOf(f));return view.value==='Runway' ? group?.runways[1]===rwy(f) : view.value==='ACC' && group?.fixes[1]===f.ff }
 function displayedTime(f: EngineFlight) { return f.state===4?f.sta:view.value === 'Runway' ? f.sta : f.staFf }
-function movable(f:EngineFlight) { return editable.value && !f.lost && !f.issue && f.mode==='sequenced' && f.state!==4 }
+function movable(f:EngineFlight) { return editable.value && !f.lost && !f.issue && f.mode==='sequenced' && f.state!==4 && (view.value!=='ACC'||!f.feederGuidanceBypassed) }
 function locked(f:EngineFlight) { return f.state===2 || f.state===3 }
 function y(time: number) { return nowBaseline.value - (time - referenceTime.value) / 60000 * pixelsPerMinute.value }
 function timeAt(element:HTMLElement,clientY:number) { return referenceTime.value+(nowBaseline.value-(clientY-element.getBoundingClientRect().top))/pixelsPerMinute.value*60000 }
@@ -396,7 +405,9 @@ function delayColor(seconds:number){return instructionColor(seconds)}
 function stateColor(f: EngineFlight) { return f.lost ? '#606060' : STATE_COLORS[f.state] }
 function flightTooltip(f:EngineFlight){
     const target=edits.value[f.callsign]?.target
-    return `${f.callsign} · ${STATE_NAMES[f.state]} · Live ETA ${utc(f.eta)} · Assigned ${f.state===0?'not stable':utc(f.sta)} · ${f.passedFeeder?'TMA sequence only':`${f.delay<0?'TTG':'TTL'} ${Math.abs(f.delay)}s`}`+
+    const instruction=controllerInstructionSeconds(f)
+    const feeder=f.passedFeeder?'TMA sequence only':f.feederGuidanceBypassed?'Feeder bypassed':`${instruction<0?'TTG':'TTL'} ${Math.abs(instruction)}s`
+    return `${f.callsign} · ${STATE_NAMES[f.state]} · Live ETA ${utc(controllerLandingEta(f))} · Assigned ${f.state===0?'not stable':utc(f.sta)} · ${feeder}`+
         (target!==undefined?` · Explicit time ${utc(target,true)} UTC; Recompute releases it`:'')+
         (f.state<4?' · Drag to gain time; restore up to the original allocation. Use Insert arrival for explicit before/after sequencing.':'')
 }
@@ -971,7 +982,8 @@ async function acknowledgeCoordination(){const m=pendingCoordination.value;if(m)
                             <button v-if="y(s.begin)<=plotHeight" class="gap-handle begin" data-gap-handle="begin" :disabled="!editable" :aria-label="`Drag closure start for ${s.runway.split('/')[1]}`" @pointerdown.stop="startGapDrag(s.id,'begin',$event)" @click.stop><span>{{utc(s.begin,true)}} START</span></button>
                         </div>
                         <button v-for="f in visibleFlights.filter(f=>groupOf(f)===g.id&&y(displayedTime(f))>=0&&y(displayedTime(f))<=plotHeight)" :key="f.callsign" class="flight" :class="{right:rightSide(f),boxed:selected===f.callsign||recomputeSelection.includes(f.callsign),selected:selected===f.callsign,'swap-target':placementPreview?.other===f.callsign,movable:movable(f),dragging:drag?.callsign===f.callsign&&drag.moved}" :data-callsign="f.callsign" :aria-pressed="selected===f.callsign" :data-state="STATE_NAMES[f.state]" :style="{top:`${dragPosition(f)}px`,color:stateColor(f)}" :title="flightTooltip(f)" @click.stop="selectFlight(f)" @contextmenu.prevent.stop="flightClick(f,$event)" @pointerdown.stop="startDrag(f,$event)" @pointerenter="highlightRadar(f.callsign)" @pointerleave="leaveRadar(f.callsign)">
-                            <span v-if="labels.totalDelay&&!f.passedFeeder">{{Math.round(f.totalDelay/60)}}</span><span v-if="labels.feeder">{{f.ff}}</span><span v-if="labels.runway">{{rwy(f).split('/')[1]}}</span><template v-if="view!=='ACC'||coverage.view!=='ACC'"><span class="type">{{f.aircraft||'UNKN'}}</span><span class="wake" :title="`Wake turbulence category: ${f.wake||'?'}`">{{f.wake||'?'}}</span></template><span v-if="delayLabel(controllerInstructionSeconds(f))" class="delay" :style="{color:delayColor(controllerInstructionSeconds(f))}">{{delayLabel(controllerInstructionSeconds(f))}}</span><strong :class="{'radar-selected':radarSelected===f.callsign}" :data-radar-selected="radarSelected===f.callsign">{{f.callsign}}</strong><span class="ff-time" :title="`${view==='Runway'?'Scheduled landing':'Scheduled feeder crossing'} ${utc(view==='Runway'?f.sta:f.staFf,true)} UTC`">{{minutes(f.state===4||view==='Runway'?f.sta:f.staFf)}}</span><span v-if="f.spacingConflict" class="conflict" title="Check spacing after this sequence change">!</span>
+                            <span v-if="labels.totalDelay&&!f.passedFeeder&&!f.feederGuidanceBypassed">{{Math.round(f.totalDelay/60)}}</span><span v-if="labels.feeder">{{f.ff}}</span><span v-if="labels.runway">{{rwy(f).split('/')[1]}}</span><template v-if="view!=='ACC'||coverage.view!=='ACC'"><span class="type">{{f.aircraft||'UNKN'}}</span><span class="wake" :title="`Wake turbulence category: ${f.wake||'?'}`">{{f.wake||'?'}}</span></template><span v-if="delayLabel(controllerInstructionSeconds(f))" class="delay" :style="{color:delayColor(controllerInstructionSeconds(f))}">{{delayLabel(controllerInstructionSeconds(f))}}</span><strong :class="{'radar-selected':radarSelected===f.callsign}" :data-radar-selected="radarSelected===f.callsign">{{f.callsign}}</strong>
+                            <span class="ff-time" :title="`${view==='Runway'?'Scheduled landing':f.feederGuidanceBypassed?'Last assigned feeder time':'Scheduled feeder crossing'} ${utc(displayedTime(f),true)} UTC`">{{minutes(displayedTime(f))}}</span><span v-if="f.spacingConflict" class="conflict" title="Check spacing after this sequence change">!</span>
                         </button>
                     </div>
                     <div class="timeline-foot"><span class="foot-left">{{view==='Runway'?displayRunways.includes(g.runways[0])?g.runways[0].split('/')[1]:'':feederSelection.includes(g.fixes[0])||view==='FLOW'?g.fixes[0] || g.name:''}}</span><span class="column-clock">{{utc(now,true)}}</span><span class="foot-right">{{view==='Runway'?displayRunways.includes(g.runways[1])?g.runways[1].split('/')[1]:'':feederSelection.includes(g.fixes[1])||view==='FLOW'?g.fixes[1] || '':''}}</span></div>
@@ -1037,7 +1049,14 @@ async function acknowledgeCoordination(){const m=pendingCoordination.value;if(m)
             <template v-else-if="dialog==='maximum-delay'"><button class="submenu-choice" v-for="n in [0,3,5,10,15]" :key="n" :disabled="!editable" @click="chooseMaximumDelay(n)">{{n}}</button><button class="submenu-choice" :disabled="!editable" @click="chooseMaximumDelay(undefined)">No limit</button></template>
             <template v-else-if="dialog==='relative-side'"><button class="submenu-choice" :disabled="!editable" @click="chooseRelativeSide('before')">Before</button><button class="submenu-choice" :disabled="!editable" @click="chooseRelativeSide('after')">After</button></template>
             <template v-else-if="dialog==='relative-insert'"><label>Insert arrival {{relativeSide}} {{relativeAnchor}}<select v-model="insertCallsign"><option value="">Select flight</option><option v-for="f in arrivalOptions" :key="f.callsign" :value="f.callsign">{{f.callsign}}</option></select></label><button :disabled="!editable||!insertCallsign" @click="saveRelativeInsert">Insert</button></template>
-            <template v-else-if="dialog==='feeders'"><label v-for="ff in feederOptions" :key="ff"><input type="checkbox" v-model="feederSelection" :value="ff">{{ff}}</label><p v-if="coverage.detected&&!feederOptions.length">No feeder fixes covered by this position.</p><button @click="dialog=''">Close</button></template>
+            <template v-else-if="dialog==='feeders'">
+                <label v-for="ff in feederOptions" :key="ff">
+                    <input type="checkbox" :checked="feederSelection.includes(ff)" @change="showFeeder(ff,($event.target as HTMLInputElement).checked)">{{ff}}
+                </label>
+                <p v-if="coverage.detected&&!feederOptions.length">No feeder fixes covered by this position.</p>
+                <button v-if="feederOptions.length" :disabled="!feederOverrides" @click="restoreAutomaticFeeders">Restore automatic coverage</button>
+                <button @click="dialog=''">Close</button>
+            </template>
             <template v-else-if="dialog==='diagnostics'"><p v-if="sequencerWarning" role="alert">{{sequencerWarning}}</p><p v-if="error" role="alert">{{error}} <button @click="error=''">Dismiss</button></p><p v-for="f in diagnosticFlights" :key="f.callsign">{{f.callsign}} — {{f.issue}} <span v-for="warning in f.dataWarnings" :key="warning">{{warning}} </span><span v-if="f.maximumDelayExceeded">Required delay exceeds this aircraft’s maximum. Change the sequence or constraints.</span><span v-if="f.trajectory?.feasible===false">The model cannot meet the configured approach conditions on this path. Review the inputs in supervision.</span><button :disabled="!editable" @click="recomputeFlights([f.callsign])">Recompute</button></p></template>
         </div>
     </div>

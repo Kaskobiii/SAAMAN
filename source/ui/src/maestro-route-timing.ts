@@ -30,30 +30,32 @@ export function distanceGatedApproachSpeed(remainingNm:number,phaseSpeed:number,
 const timingEligible=(p:TelemetryFlight)=>p.arrival==='ESSA'&&!(p.assignedHeading&&p.assignedHeading>0)&&!p.routeProblem&&p.speedDataValid!==false&&
  Number.isFinite(p.altitude)&&p.altitude>=350&&p.altitude<=60000&&Number.isFinite(p.groundspeed)&&p.groundspeed>=60&&p.groundspeed<=1200&&
  Number.isFinite(p.verticalSpeed??0)&&(p.verticalSpeed??0)<=300
-function straightInPoints(p:TelemetryFlight){
- // Some SDK routes append the cleared final fix after an obsolete STAR and
- // mark even its runway point as passed. Recover only an explicit direct to
- // a fix on this runway's extended centreline, never an arbitrary shortcut.
- if(p.arrival!=='ESSA'||!p.direct||(p.assignedHeading??0)>0)return undefined
+function directApproachPoints(p:TelemetryFlight){
+ // The SDK can append the cleared approach after an obsolete threshold.
+ // Require the remaining route to show a join onto this runway's final.
+ if(p.arrival!=='ESSA'||!p.direct||(p.assignedHeading??0)>0||p.topskyHoldingPoint||p.topskyMissedApproach)return undefined
  const threshold=p.threshold??STAR_RUNWAYS[p.runway]
  const start=p.route.findIndex(q=>q.name===p.direct&&q.seconds>=0)
  if(!positioned(threshold)||!Number.isFinite(threshold?.heading)||start<0)return undefined
  const points=p.route.slice(start).filter(q=>q.seconds>=0&&q.name!==p.arrival)
  if(!points.length||!points.every(positioned))return undefined
  let along=Infinity
- for(const point of points){
+ for(const [index,point] of points.entries()){
   const relative=finalPosition(point as any,threshold!)
-  if(relative.along<1||relative.along>30||Math.abs(relative.cross)>.5||relative.along>=along||headingDifference(bearingBetween(point as any,threshold!),threshold!.heading)>10)return undefined
+  if(relative.along<1||relative.along>30||relative.along>=along)return undefined
+  const onFinal=Math.abs(relative.cross)<=.5&&headingDifference(bearingBetween(point as any,threshold!),threshold!.heading)<=10
+  // An explicit base fix can precede a published final fix already present
+  // in the route. An isolated off-centreline direct has no observed join.
+  if(!onFinal&&(index!==0||points.length<2||Math.abs(relative.cross)>12))return undefined
   along=relative.along
  }
  return [...points,{name:`SA${p.runway}`,seconds:0,latitude:threshold!.latitude,longitude:threshold!.longitude}]
 }
 export function remainingRoute(p:TelemetryFlight){
  if(!positioned(p)||!Array.isArray(p.route)||p.route.length>512||!Number.isFinite(p.positionAgeSeconds??0)||(p.positionAgeSeconds??0)>15)return undefined
- const end=p.route.findIndex(q=>q.name===`SA${p.runway}`)
  const direct=p.direct?p.route.findIndex(q=>q.name===p.direct&&q.seconds>=0):-1
- const normal=end>=0&&Number.isFinite(p.route[end].seconds)&&p.route[end].seconds>=0&&direct<=end
- const points=normal?p.route.slice(0,end+1).filter((q,i)=>Number.isFinite(q.seconds)&&q.seconds>=0&&(direct<0||i>=direct)):straightInPoints(p)
+ const end=p.route.findIndex((q,i)=>q.name===`SA${p.runway}`&&Number.isFinite(q.seconds)&&q.seconds>=0&&i>=direct)
+ const points=end>=0?p.route.slice(Math.max(0,direct),end+1).filter(q=>Number.isFinite(q.seconds)&&q.seconds>=0):directApproachPoints(p)
  if(!points?.length||!points.every(positioned))return undefined
  let prior=p,distance=0,feeder:{name:string;distanceNm:number}|undefined
  for(const point of points){

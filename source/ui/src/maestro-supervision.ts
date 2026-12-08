@@ -1,4 +1,4 @@
-import { STATE_NAMES, type EngineSnapshot, type FlightEdit } from './maestro-engine'
+import { STATE_NAMES, expiredAutomaticFeederGain, type EngineSnapshot, type FlightEdit } from './maestro-engine'
 import {explainSlot} from './maestro-slot-reasons'
 import {isAutomaticCorrection} from './maestro-automatic-notices'
 
@@ -15,7 +15,9 @@ export function observeSnapshot(previous:EngineSnapshot|null,next:EngineSnapshot
         if(prior.state!==f.state)add(f.callsign,'State',`${STATE_NAMES[prior.state]} → ${STATE_NAMES[f.state]}`)
         if(f.state===4&&prior.state!==4)add(f.callsign,'Landing evidence',`${f.landingDetection??'manual'} · ${f.landingRunway??`${f.arrival}/${f.runway}`}`)
         if(prior.mode!==f.mode)add(f.callsign,'Mode',`${prior.mode} → ${f.mode}`)
-        if(prior.delay!==f.delay)add(f.callsign,'Instruction',`${prior.delay}s → ${f.delay}s (positive = lose)`)
+        const previousInstruction=expiredAutomaticFeederGain(prior)?0:prior.delay
+        const instruction=expiredAutomaticFeederGain(f)?0:f.delay
+        if(previousInstruction!==instruction)add(f.callsign,'Instruction',`${previousInstruction}s → ${instruction}s (positive = lose)`)
         if(Math.abs(prior.sta-f.sta)>=1000)add(f.callsign,'Landing slot',`${new Date(prior.sta).toISOString().slice(11,19)} → ${new Date(f.sta).toISOString().slice(11,19)} UTC · ${explainSlot(f,next,edits).summary}`)
         if(prior.order!==f.order)add(f.callsign,'Sequence',`${prior.order+1} → ${f.order+1}`)
         if(prior.predictionSource!==f.predictionSource||prior.vectorDetection!==f.vectorDetection)add(f.callsign,'Prediction',`${prior.predictionSource??'unknown'} → ${f.predictionSource??'unknown'}${f.vectorDetection?' · '+f.vectorDetection:''}`)

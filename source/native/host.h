@@ -12,6 +12,7 @@ public:
     Host(HINSTANCE module,std::shared_ptr<Context> context);
     ~Host();
     void Show(bool supervisor=false);
+    void ResetLayout();
     void Hide();
     void Pulse();
     void RefreshHostUi();

@@ -1,8 +1,10 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {DEFAULT_CONFIG,validateConfig,runEngine,euroscopeBufferMinutes,euroscopeFeederBufferMinutes,euroscopeInstruction,toJuhaSequence,toTopSkySequence,delayLabel} from '../src/maestro-engine.ts'
+import {DEFAULT_CONFIG,validateConfig,runEngine,euroscopeBufferMinutes,euroscopeFeederBufferMinutes,euroscopeInstruction,toJuhaSequence,toTopSkySequence,delayLabel,controllerInstructionSeconds,controllerLandingEta,showsAccFeederTime} from '../src/maestro-engine.ts'
 import {sharedSettings,mergeSharedSettings} from '../src/maestro-settings.ts'
 import {informationRoute} from '../src/maestro-operations.ts'
+import {STAR_FEEDERS,STAR_RUNWAYS} from '../src/maestro-star-prediction.ts'
+import {bearingBetween} from '../src/maestro-geometry.ts'
 import directFixture from './fixtures/skipped-feeder-direct.json' with {type:'json'}
 import advanceFixture from './fixtures/entered-manual-advance.json' with {type:'json'}
 import speedFixture from './fixtures/high-speed-recompute.json' with {type:'json'}
@@ -429,8 +431,10 @@ test('BTI1M1 feeder bypass clears native and TopSky guidance without removing it
  assert.equal(f.feederObservationSource,'bypassed');assert.equal(f.feederEtaAvailable,false)
  assert.equal(f.passedFeeder,false);assert.equal(f.line0Suppressed,true)
  assert.equal(f.state,initial.flights[0].state);assert.ok(f.eta<initial.flights[0].eta)
+ assert.equal(f.staFf,initial.flights[0].staFf);assert.equal(showsAccFeederTime(f),true)
  for(const seconds of [-120,0,120]){
   const snapshot={...next,flights:[{...f,delay:seconds}]},saved=JSON.stringify(snapshot)
+  assert.equal(controllerInstructionSeconds(snapshot.flights[0]),0)
   assert.equal(euroscopeInstruction(snapshot.flights[0]),0)
   assert.deepEqual(toTopSkySequence(snapshot,c,edits).sequence,[],'zero is insufficient: TopSky can render G00')
   const shared=toJuhaSequence(snapshot,c,edits).sequence
@@ -451,6 +455,9 @@ test('a confirmed bypass stays hidden through heading and Recompute, then restor
  assert.equal(back.flights[0].feederObservationSource,'route');assert.equal(back.flights[0].passedFeeder,false)
  assert.equal(back.flights[0].line0Suppressed,false)
  assert.equal(toTopSkySequence(back,c,{}).sequence[0].callsign,'BTI1M1')
+ const restoredStar=runEngine(packet([{...heading,route:p.route}],at),c,{},next).flights[0]
+ assert.equal(restoredStar.feederObservationSource,'bypassed');assert.equal(restoredStar.line0Suppressed,true)
+ assert.equal(restoredStar.staFf,next.flights[0].staFf);assert.equal(controllerInstructionSeconds(restoredStar),0)
 })
 
 test('a bypass cutoff does not reappear when geometry subsequently confirms the feeder is behind',()=>{
@@ -459,6 +466,50 @@ test('a bypass cutoff does not reappear when geometry subsequently confirms the 
  const after=runEngine(packet([p],now+2000),c,{},next),f=after.flights[0]
  assert.equal(f.passedFeeder,true);assert.equal(f.feederObservationSource,'passed')
  assert.equal(f.line0Suppressed,true);assert.equal(toTopSkySequence(after,c,{}).sequence.length,0)
+ assert.equal(showsAccFeederTime(f),false);assert.equal(f.staFf,next.flights[0].staFf)
+})
+
+test('ELTOK direct to 01R base updates the live landing forecast and keeps the accepted slot and feeder reference',()=>{
+ const c={...config(),active:['ESSA/01R'],departureRunway:'ESSA/01L',automaticTrafficModes:false}
+ const rwy=STAR_RUNWAYS['01R'],h=rwy.heading*Math.PI/180
+ const point=(along,cross=0)=>({latitude:rwy.latitude+(-along*Math.cos(h)-cross*Math.sin(h))/60,
+  longitude:rwy.longitude+(-along*Math.sin(h)+cross*Math.cos(h))/(60*Math.cos(rwy.latitude*Math.PI/180))})
+ const feeder={name:'ELTOK',seconds:120,...STAR_FEEDERS.ELTOK}
+ const threshold={name:'SA01R',seconds:1800,...rwy},base={name:'BASE01R',seconds:820,...point(14,-6)}
+ const final={name:'FI01R',seconds:1100,...point(8)},detour={name:'STAR01R',seconds:1080,...point(36,15)}
+ const p=flight({callsign:'BASETEST',runway:'01R',threshold:rwy,star:'ELTOK7P',latitude:59.86,longitude:16.81,
+  altitude:9000,groundspeed:270,route:[feeder,detour,final,threshold],landingSeconds:1800})
+ const first=runEngine(packet([p]),c,{}),old=first.flights[0]
+ assert.equal(old.state,2);assert.equal(old.passedFeeder,false)
+ const direct={...p,direct:base.name,heading:bearingBetween(p,base),route:[feeder,detour,{...threshold,seconds:-60},base,final]}
+ const snapshot=runEngine(packet([direct],now+1000),c,{},first),f=snapshot.flights[0]
+ assert.equal(f.issue,'');assert.equal(f.passedFeeder,false);assert.equal(f.feederGuidanceBypassed,true)
+ assert.equal(f.landingPrediction.method,'aircraft-profile');assert.equal(f.landingPrediction.routeTiming.feeder,undefined)
+ assert.ok(controllerLandingEta(f)<controllerLandingEta(old)-120000)
+ assert.equal(controllerLandingEta(f),f.liveBufferedEta)
+ assert.equal(informationRoute(f,now+1000).at(-1).time,controllerLandingEta(f))
+ assert.equal(f.sta,old.sta);assert.equal(f.staFf,old.staFf);assert.equal(showsAccFeederTime(f),true)
+ assert.equal(f.guidance.instructionSeconds,0)
+ const fresh=runEngine(packet([direct],now+1000),c,{}).flights[0]
+ assert.equal(fresh.feederGuidanceBypassed,true);assert.equal(showsAccFeederTime(fresh),false,'no previous allocation exists')
+ const nextThreshold={...threshold,seconds:960},retainedRoute={...direct,route:[...direct.route,nextThreshold]}
+ const withThreshold=runEngine(packet([retainedRoute],now+1000),c,{},first).flights[0]
+ assert.equal(controllerLandingEta(withThreshold),controllerLandingEta(f))
+ assert.equal(withThreshold.landingPrediction.rawSeconds,nextThreshold.seconds)
+ assert.equal(withThreshold.landingPrediction.distanceNm,f.landingPrediction.distanceNm)
+ const stale=structuredClone(first),staleFlight=stale.flights[0],eta=now+3200000,etaFf=now+2400000
+ Object.assign(staleFlight,{eta,etaFf,liveBufferedEta:eta,liveBufferedEtaFf:etaFf,sta:eta,staFf:etaFf,routeTimingGuard:{trusted:{eta,etaFf}}})
+ const staleCut=runEngine(packet([retainedRoute],now+1000),c,{},stale).flights[0]
+ assert.equal(staleCut.routeTimingQuarantined,false,'the old feeder estimate cannot invalidate the cleared arrival')
+ assert.equal(controllerLandingEta(staleCut),controllerLandingEta(f));assert.equal(staleCut.staFf,etaFf)
+ const abeam={...direct,latitude:(p.latitude+rwy.latitude)/2,longitude:(p.longitude+rwy.longitude)/2}
+ const later=runEngine(packet([abeam],now+2000),c,{},snapshot).flights[0]
+ assert.equal(later.passedFeeder,true);assert.equal(showsAccFeederTime(later),false);assert.equal(later.sta,old.sta)
+ const entered=runEngine(packet([{...p,latitude:abeam.latitude,longitude:abeam.longitude}],now+1000),c,{},first)
+ const afterEntry=runEngine(packet([{...abeam,heading:bearingBetween(abeam,base)}],now+2000),c,{},entered).flights[0]
+ assert.equal(afterEntry.passedFeeder,true);assert.equal(afterEntry.feederGuidanceBypassed,false)
+ assert.equal(controllerLandingEta(afterEntry),afterEntry.liveBufferedEta)
+ assert.ok(controllerLandingEta(afterEntry)<entered.flights[0].eta);assert.equal(afterEntry.sta,entered.flights[0].sta)
 })
 
 test('a route outage alone does not invent a bypass and a manual feeder estimate restores guidance',()=>{
@@ -475,7 +526,7 @@ test('a route outage alone does not invent a bypass and a manual feeder estimate
 
 test('TopSky clears only suppressed feeder rows and keeps other arrivals and the complete runway plan',()=>{
  const {c,next}=xilanDirect(),f=next.flights[0]
- const active={...f,callsign:'KEEP',line0Suppressed:false,delay:120}
+ const active={...f,callsign:'KEEP',line0Suppressed:false,feederGuidanceBypassed:false,delay:120}
  const snapshot={...next,flights:[{...f,line0Suppressed:true},active]},saved=JSON.stringify(snapshot)
  const local=toTopSkySequence(snapshot,c,{}),shared=toJuhaSequence(snapshot,c,{})
  assert.deepEqual(local.sequence.map(f=>f.callsign),['KEEP']);assert.equal(local.sequence[0].ttlttg_ff,120)

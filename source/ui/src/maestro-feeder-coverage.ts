@@ -3,6 +3,8 @@
 // the feeder at FL200. APP-W's ELTOK role is the requested AMAN exception;
 // receiving APP positions do not acquire/remove upstream feeder coverage.
 export const ESSA_FEEDERS=['NILUG','ELTOK','VACRA','XILAN'] as const
+export type EssaFeeder=(typeof ESSA_FEEDERS)[number]
+export type FeederDisplayOverrides=Partial<Record<EssaFeeder,boolean>>
 const ownership:Record<string,string[]>={
     NILUG:['S2','S7','S9','S1','S3','AA'],
     ELTOK:['W','S8','S3','SN','S1','AA'],
@@ -34,5 +36,15 @@ export function feederCoverage(own:ControllerPresence,controllers:ControllerPres
     }
     const online=new Set([ownPosition,...controllers.filter(c=>c&&c.controller!==false&&(c.facility===undefined||c.facility>=5)).map(position)].filter(Boolean))
     for(const feeder of ESSA_FEEDERS)owners[feeder]=ownership[feeder].find(id=>online.has(id))??null
-    return {detected:true,view:ownPosition==='W'?'ARR-W':'ACC',position:ownPosition,feeders:ESSA_FEEDERS.filter(ff=>owners[ff]===ownPosition),owners}
+    // A sole S3 controller needs the whole ACC picture, including the ELTOK
+    // feeder when APP-W is handling its arrivals.
+    const soleS3=ownPosition==='S3'&&[...online].every(id=>id==='S3'||id==='W')
+    const feeders=ESSA_FEEDERS.filter(ff=>owners[ff]===ownPosition||(soleS3&&ff==='ELTOK'))
+    return {detected:true,view:ownPosition==='W'?'ARR-W':'ACC',position:ownPosition,feeders,owners}
+}
+
+export function feederDisplay(coverage:FeederCoverage,overrides:FeederDisplayOverrides={}):{options:readonly EssaFeeder[];selected:string[]} {
+    const options=coverage.view==='ARR-W'?['ELTOK'] as const:
+        coverage.view==='ACC'&&(!coverage.detected||coverage.position)?ESSA_FEEDERS:[]
+    return {options,selected:options.filter(ff=>overrides[ff]??coverage.feeders.includes(ff))}
 }

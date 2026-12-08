@@ -2,6 +2,8 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {DEFAULT_CONFIG,runEngine} from '../src/maestro-engine.ts'
 import fixture from './fixtures/recording-10-unstable.json' with {type:'json'}
+import incidentalOrder from './fixtures/recording-20261122-incidental-order.json' with {type:'json'}
+import lateReacquisition from './fixtures/recording-20261122-late-reacquisition.json' with {type:'json'}
 const now=Date.UTC(2026,9,15,17)
 const config=()=>({...structuredClone(DEFAULT_CONFIG),rates:{...DEFAULT_CONFIG.rates,'ESSA/19R':115},unstableSeconds:0,minimumNewSeconds:0})
 const flight=(extra={})=>({callsign:'FIRST',aircraft:'B38M',wake:'M',departure:'ESNS',arrival:'ESSA',runway:'19R',route:[{name:'VACRA',seconds:1600}],landingSeconds:2400,distanceNm:200,groundspeed:300,altitude:20000,positionAgeSeconds:0,...extra})
@@ -70,4 +72,35 @@ test('stale or unusable Unstable telemetry cannot restore an obsolete captured t
   const next=runEngine(packet([{...p,...extra}],now+4000),c,{},valid).flights[0]
   assert.equal(next.eta,a.eta);assert.equal(next.sta,a.sta);assert.equal(next.staFf,a.staFf)
  }
+})
+
+test('an earlier automatic arrival does not jump back behind later traffic because of an incidental edit rank',()=>{
+ const {input,config,edits,previous}=structuredClone(incidentalOrder)
+ assert.equal(edits.WEST1.orderExplicit,false)
+ const updated=runEngine(input,config,edits,previous)
+ const west=updated.flights.find(f=>f.callsign==='WEST1')
+ const east=updated.flights.find(f=>f.callsign==='EAST2')
+ assert.equal(west.state,0)
+ assert.ok(west.eta<east.eta)
+ assert.ok(west.order<east.order)
+ assert.equal(west.sta,west.eta)
+ assert.equal(west.delay,0)
+})
+
+test('a newly observed later arrival keeps two earlier Stable feeder slots in place',()=>{
+ const {input,config,edits,previous}=structuredClone(lateReacquisition)
+ assert.equal(previous.flights.some(f=>f.callsign==='LATE1'),false)
+ const updated=runEngine(input,config,edits,previous)
+ const west=updated.flights.find(f=>f.callsign==='WEST1')
+ const east=updated.flights.find(f=>f.callsign==='EAST1')
+ const late=updated.flights.find(f=>f.callsign==='LATE1')
+ assert.ok(west.order<east.order&&east.order<late.order)
+ for(const f of [west,east]){
+  const before=previous.flights.find(p=>p.callsign===f.callsign)
+  assert.equal(f.state,1)
+  assert.ok(Math.abs(f.sta-before.sta)<1)
+  assert.ok(Math.abs(f.staFf-before.staFf)<1)
+ }
+ assert.equal(late.sta,late.eta)
+ assert.ok(late.sta-east.sta>=config.rates['ESSA/01R']*1000)
 })

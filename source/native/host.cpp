@@ -26,7 +26,53 @@ using Microsoft::WRL::Callback;
 namespace saaman {
 namespace {
 constexpr UINT ShowMessage=WM_APP+41,StopMessage=WM_APP+42,CloseAuth=WM_APP+43,HideMessage=WM_APP+44,PulseMessage=WM_APP+45,AttachMessage=WM_APP+46,ToggleMessage=WM_APP+47,InputMessage=WM_APP+48,EditMessage=WM_APP+49,AircraftSelectionMessage=WM_APP+50,AircraftHoverResetMessage=WM_APP+51;
-struct Attachment {HWND parent;RECT radar;};
+constexpr UINT ResetLayoutMessage=WM_APP+52;
+struct Attachment {HWND parent{};RECT reportedRadar{},radar{},visibleRadar{};int monitorCount=0;};
+RECT ClientRadarBounds(HWND parent,RECT area){
+    RECT client{},visible{};
+    return GetClientRect(parent,&client)&&IntersectRect(&visible,&area,&client)?visible:area;
+}
+RECT VisibleRadarBounds(HWND parent,RECT area,bool test){
+    if(test)return area;
+    // A move between monitors can clip the radar without changing its client size.
+    RECT screen=area,visible{};
+    MapWindowPoints(parent,HWND_DESKTOP,reinterpret_cast<POINT*>(&screen),2);
+    MONITORINFO monitor{sizeof(MONITORINFO)};
+    if(!GetMonitorInfoW(MonitorFromRect(&screen,MONITOR_DEFAULTTONEAREST),&monitor)||!IntersectRect(&visible,&screen,&monitor.rcWork))return area;
+    MapWindowPoints(HWND_DESKTOP,parent,reinterpret_cast<POINT*>(&visible),2);
+    return visible;
+}
+struct TitleVisibility {RECT bounds;bool reachable=false;};
+BOOL CALLBACK CheckTitleVisibility(HMONITOR monitor,HDC,LPRECT,LPARAM parameter){
+    auto& title=*reinterpret_cast<TitleVisibility*>(parameter);
+    MONITORINFO info{sizeof(MONITORINFO)};RECT visible{};
+    if(GetMonitorInfoW(monitor,&info)&&IntersectRect(&visible,&title.bounds,&info.rcWork)){
+        const LONG width=title.bounds.right-title.bounds.left,height=title.bounds.bottom-title.bounds.top;
+        title.reachable=visible.right-visible.left>=std::min(80L,width)&&visible.bottom-visible.top>=(height+1)/2;
+    }
+    return !title.reachable;
+}
+bool TitleIsReachable(HWND parent,RECT bounds){
+    bounds.bottom=std::min(bounds.bottom,bounds.top+18);
+    MapWindowPoints(parent,HWND_DESKTOP,reinterpret_cast<POINT*>(&bounds),2);
+    TitleVisibility title{bounds};
+    EnumDisplayMonitors(nullptr,&bounds,CheckTitleVisibility,reinterpret_cast<LPARAM>(&title));
+    return title.reachable;
+}
+RECT DefaultPanelBounds(RECT area,bool supervisor){
+    const LONG width=area.right-area.left,height=area.bottom-area.top;
+    const LONG panelWidth=std::min(width,std::clamp(width-90,260L,supervisor?1050L:780L));
+    const LONG panelHeight=std::min(height,std::clamp(height-30,380L,760L));
+    const LONG x=area.left+std::min(85L,width-panelWidth),y=area.top+std::min(25L,height-panelHeight);
+    return {x,y,x+panelWidth,y+panelHeight};
+}
+RECT FitPanelBounds(RECT current,RECT area){
+    const LONG width=std::min(current.right-current.left,area.right-area.left);
+    const LONG height=std::min(current.bottom-current.top,area.bottom-area.top);
+    const LONG x=std::clamp(current.left,area.left,area.right-width);
+    const LONG y=std::clamp(current.top,area.top,area.bottom-height);
+    return {x,y,x+width,y+height};
+}
 const wchar_t* WindowClass=L"SAAMANNativeWindow";
 std::wstring Wide(const std::string& text){const int size=MultiByteToWideChar(CP_UTF8,0,text.data(),static_cast<int>(text.size()),nullptr,0);std::wstring result(size,L'\0');MultiByteToWideChar(CP_UTF8,0,text.data(),static_cast<int>(text.size()),result.data(),size);return result;}
 std::string Narrow(const wchar_t* text){if(!text)return {};const int size=WideCharToMultiByte(CP_UTF8,0,text,-1,nullptr,0,nullptr,nullptr);std::string result(size,'\0');WideCharToMultiByte(CP_UTF8,0,text,-1,result.data(),size,nullptr,nullptr);if(!result.empty())result.pop_back();return result;}
@@ -74,14 +120,42 @@ struct Host::Impl {
         void Reply(int id,const Json& result,bool ok=true,int status=200,const std::string& error=""){
             if(!browser)return;const auto message=Wide(Json({{"id",id},{"ok",ok},{"result",result},{"status",status},{"error",error}}).dump());browser->PostWebMessageAsJson(message.c_str());
         }
+        void FitRadar(bool reset=false){
+            if(auth||!hwnd||IsRectEmpty(&host.radar))return;
+            RECT current{};
+            if(!GetWindowRect(hwnd,&current))return;
+            MapWindowPoints(HWND_DESKTOP,host.parent,reinterpret_cast<POINT*>(&current),2);
+
+            RECT bounds=reset?DefaultPanelBounds(host.visibleRadar,supervisor):FitPanelBounds(current,host.radar);
+            // EuroScope can span displays. Leave the pane in place if its title
+            // can still be grabbed on any monitor intersecting the radar.
+            if(!reset&&!host.context->test&&!TitleIsReachable(host.parent,bounds))bounds=FitPanelBounds(current,host.visibleRadar);
+            if(EqualRect(&bounds,&current))return;
+
+            dragging=false;resizing=false;
+            if(GetCapture()==hwnd)ReleaseCapture();
+            SetWindowPos(hwnd,nullptr,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,SWP_NOZORDER|SWP_NOACTIVATE);
+        }
+        void MoveFrame(POINT cursor){
+            const auto area=host.radar;
+            const LONG dx=cursor.x-dragStart.x,dy=cursor.y-dragStart.y;
+            LONG width=dragRect.right-dragRect.left,height=dragRect.bottom-dragRect.top,x=dragRect.left,y=dragRect.top;
+            if(resizing){
+                const LONG availableWidth=area.right-x,availableHeight=area.bottom-y;
+                width=std::min(availableWidth,std::max(260L,width+dx));
+                height=std::min(availableHeight,std::max(380L,height+dy));
+            }else{
+                x=std::max(area.left,std::min(x+dx,area.right-width));
+                y=std::max(area.top,std::min(y+dy,area.bottom-height));
+            }
+            SetWindowPos(hwnd,HWND_TOP,x,y,width,height,SWP_NOACTIVATE|SWP_NOCOPYBITS);
+        }
         void Create(bool show=true){
             if(!auth){
                 if(!IsWindow(host.parent)){destroying=true;return;}
                 hostOcclusion.Bind(host.parent);
-                const auto area=host.radar;const int width=std::min(supervisor?1050:780,static_cast<int>(area.right-area.left-90)),height=std::min(760,static_cast<int>(area.bottom-area.top-30));
-                const int panelWidth=std::min(std::max(260,width),static_cast<int>(area.right-area.left)),panelHeight=std::min(std::max(380,height),static_cast<int>(area.bottom-area.top));
-                const int x=area.left+std::min(85,std::max(0,static_cast<int>(area.right-area.left)-panelWidth)),y=area.top+std::min(25,std::max(0,static_cast<int>(area.bottom-area.top)-panelHeight));
-                hwnd=CreateWindowExW(WS_EX_NOPARENTNOTIFY,WindowClass,supervisor?L"SAAMAN SUPERVISION":L"AMAN",WS_CHILD|WS_CLIPCHILDREN|WS_CLIPSIBLINGS,x,y,panelWidth,panelHeight,host.parent,nullptr,host.module,this);
+                const auto bounds=DefaultPanelBounds(host.visibleRadar,supervisor);
+                hwnd=CreateWindowExW(WS_EX_NOPARENTNOTIFY,WindowClass,supervisor?L"SAAMAN SUPERVISION":L"AMAN",WS_CHILD|WS_CLIPCHILDREN|WS_CLIPSIBLINGS,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,host.parent,nullptr,host.module,this);
                 if(!floating){host.panels[supervisor?1:0].store(hwnd);host.visible[supervisor?1:0].store(hwnd!=nullptr&&show);}
             }else{
             HWND owner=GetForegroundWindow();DWORD pid=0;GetWindowThreadProcessId(owner,&pid);if(pid!=GetCurrentProcessId())owner=nullptr;
@@ -126,6 +200,7 @@ struct Host::Impl {
         void Bounds(){if(controller&&hwnd){RECT rect;GetClientRect(hwnd,&rect);controller->put_Bounds(rect);}}
         void Present(bool show){
             if(!hwnd)return;
+            if(show)FitRadar();
             if(!show&&!auth&&!floating&&!supervisor){host.ClearAircraftHover();if(browser)browser->PostWebMessageAsJson(L"{\"event\":\"aircraft-hover-reset\"}");}
             if(floating)floatingVisible=show;
             if(!show&&!auth&&!floating)for(const auto& child:host.windows)if(child->floating&&child->floatingOwner.lock().get()==this&&!child->destroying){child->Present(false);if(browser){const auto event=Wide(Json({{"event","floating-close"},{"key",child->floatingKey}}).dump());browser->PostWebMessageAsJson(event.c_str());}}
@@ -256,14 +331,7 @@ struct Host::Impl {
                             self->dragStart={data.at("x").get<LONG>(),data.at("y").get<LONG>()};GetWindowRect(self->hwnd,&self->dragRect);MapWindowPoints(HWND_DESKTOP,GetParent(self->hwnd),reinterpret_cast<POINT*>(&self->dragRect),2);self->Reply(id,true);return S_OK;
                         }
                         if(!self->auth&&(method=="host:frame-move"||method=="host:frame-end")){
-                            if(self->dragging||self->resizing){
-                                POINT cursor{data.at("x").get<LONG>(),data.at("y").get<LONG>()};
-                                const int dx=cursor.x-self->dragStart.x,dy=cursor.y-self->dragStart.y;const auto area=self->host.radar;
-                                int width=self->dragRect.right-self->dragRect.left,height=self->dragRect.bottom-self->dragRect.top,x=self->dragRect.left,y=self->dragRect.top;
-                                if(self->resizing){width=std::max(260,std::min(width+dx,static_cast<int>(area.right-x)));height=std::max(380,std::min(height+dy,static_cast<int>(area.bottom-y)));}
-                                else{x=std::max(static_cast<int>(area.left),std::min(x+dx,static_cast<int>(area.right)-width));y=std::max(static_cast<int>(area.top),std::min(y+dy,static_cast<int>(area.bottom)-height));}
-                                SetWindowPos(self->hwnd,HWND_TOP,x,y,width,height,SWP_NOACTIVATE|SWP_NOCOPYBITS);
-                            }
+                            if(self->dragging||self->resizing)self->MoveFrame({data.at("x").get<LONG>(),data.at("y").get<LONG>()});
                             if(method=="host:frame-end"){self->dragging=false;self->resizing=false;}
                             self->Reply(id,true);return S_OK;
                         }
@@ -501,15 +569,18 @@ const docs=()=>[document,...(window.__SAAMAN_FLOATING_DOCUMENTS__?.values()??[])
                     await rpc('host:test-coordination',{connectionType:1});await rpc('host:coordination',{message:notification,enabled:true,busy:false});
                     if((await rpc('host:test-coordination')).message?.id!==notification.id)throw Error('Direct instance did not receive coordination');
                     await rpc('host:coordination',{message:null});result.coordinationPrimaryOnly=true;result.coordinationImmediateClose=true;
-                    find('[data-action=rates]').click();await wait(60);
-                    const rateSlider=find('[data-input=arrival-rate-slider]');result.rateBounds=rateSlider?.min==='60'&&rateSlider?.max==='600';if(!result.rateBounds)throw Error('Arrival rate must allow only 6–60 per hour');
+                    find('[data-action=rates]').click();await floatingReady('dialog','[data-dialog=rates]');
+                    const rateSlider=find('[data-input=arrival-rate-slider]');result.rateBounds=rateSlider?.min==='6'&&rateSlider?.max==='60'&&rateSlider?.step==='1';if(!result.rateBounds)throw Error('Arrival rate must allow only 6–60 per hour');
                     const slider=find('[data-input=apply-time-slider]');slider.value='10';slider.dispatchEvent(new Event('input',{bubbles:true}));await wait(80);
                     const line=find('.change-time-marker.preview');if(!line||getComputedStyle(line).borderTopStyle!=='solid')throw Error('Draft time marker must be solid');
                     result.solidTimeMarker=true;find('.dialog-title button').click();
                     await rpc('host:test-runways');find('[data-action=configuration]').click();await floatingReady('dialog','[data-dialog=configuration]');
                     result.configurationCloseAligned=checkTitleClose(find('[data-dialog=configuration] .dialog-title'));if(!result.configurationCloseAligned)throw Error('Configuration close button is outside title bar');await rpc('host:test-floating',{key:'dialog',capture:true});
                     const sync=find('[data-action=sync-euroscope]');if(!sync||sync.disabled)throw Error('Sync EuroScope unavailable for the local sequencer');sync.click();await wait(500);
-                    result.runwaySync=/01R\s*\/\s*01L/.test(find('[data-action=configuration]').innerText);if(!result.runwaySync)throw Error('Sync EuroScope did not apply ARR/DEP selections');
+                    result.runwaySync=find('[data-input=arrival-runway]').value==='ESSA/01R'&&find('[data-input=departure-runway]').value==='ESSA/01L';
+                    if(!result.runwaySync)throw Error('Sync EuroScope did not fill ARR/DEP selections');
+                    find('[data-action=save-rates]').click();await wait(350);
+                    if(!/01R\s*\/\s*01L/.test(find('[data-action=configuration]').innerText))throw Error('Apply did not update ARR/DEP selections');
                     // Saving an unchanged connection must not leave/reload the current pane.
                     [...findAll('.view-buttons button')].find(b=>b.innerText.includes('MAESTRO')).click();await wait(40);
                     await floatingReady('global','.global-menu');
@@ -670,11 +741,7 @@ const docs=()=>[document,...(window.__SAAMAN_FLOATING_DOCUMENTS__?.values()??[])
                 if(y<18||x>=client.right-7||y>=client.bottom-7){dragging=y<18;resizing=!dragging;GetCursorPos(&dragStart);GetWindowRect(hwnd,&dragRect);MapWindowPoints(HWND_DESKTOP,GetParent(hwnd),reinterpret_cast<POINT*>(&dragRect),2);SetCapture(hwnd);return 0;}
             }
             if(!auth&&message==WM_MOUSEMOVE&&(dragging||resizing)){
-                POINT current;GetCursorPos(&current);const int dx=current.x-dragStart.x,dy=current.y-dragStart.y;const auto area=host.radar;
-                int width=dragRect.right-dragRect.left,height=dragRect.bottom-dragRect.top,x=dragRect.left,y=dragRect.top;
-                if(resizing){width=std::max(260,std::min(width+dx,static_cast<int>(area.right-x)));height=std::max(380,std::min(height+dy,static_cast<int>(area.bottom-y)));}
-                else{x=std::max(static_cast<int>(area.left),std::min(x+dx,static_cast<int>(area.right)-width));y=std::max(static_cast<int>(area.top),std::min(y+dy,static_cast<int>(area.bottom)-height));}
-                SetWindowPos(hwnd,HWND_TOP,x,y,width,height,SWP_NOACTIVATE);return 0;
+                POINT current{};if(GetCursorPos(&current))MoveFrame(current);return 0;
             }
             if(message==WM_LBUTTONUP||message==WM_CAPTURECHANGED){dragging=false;resizing=false;if(message==WM_LBUTTONUP&&GetCapture()==hwnd)ReleaseCapture();}
             if(!auth&&message==WM_SETCURSOR){POINT point;GetCursorPos(&point);ScreenToClient(hwnd,&point);RECT client;GetClientRect(hwnd,&client);if(point.x>=client.right-7||point.y>=client.bottom-7){SetCursor(LoadCursorW(nullptr,IDC_SIZENWSE));return TRUE;}}
@@ -729,7 +796,7 @@ const docs=()=>[document,...(window.__SAAMAN_FLOATING_DOCUMENTS__?.values()??[])
     void SyncCoordination(){
         if(!context->sdkSurfaces||!coordination)return;auto surface=coordination->Surface(parent);{std::lock_guard lock(surfaceMutex);surfaces[surface.id]=std::move(surface);}MarkRadarDirty();
     }
-    HWND parent=nullptr,testParent=nullptr,requestedParent=nullptr;RECT radar{},requestedRadar{};std::mutex binding;std::atomic<bool> visible[2]{};std::atomic<HWND> panels[2]{};std::atomic<bool> radarDirty{false};std::atomic<HWND> redrawTarget{nullptr};std::atomic<UINT> redrawMessage{0};
+    HWND parent=nullptr,testParent=nullptr;RECT reportedRadar{},radar{},visibleRadar{};Attachment requestedAttachment{};std::mutex binding;std::atomic<bool> visible[2]{};std::atomic<HWND> panels[2]{};std::atomic<bool> radarDirty{false};std::atomic<HWND> redrawTarget{nullptr};std::atomic<UINT> redrawMessage{0};
     HWND uiObserver=nullptr;bool hostUiBusy=false;
     void ClearAircraftHover(){
         bool changed=false;{std::lock_guard lock(context->mutex);changed=!context->aircraftHover.callsign.empty();context->aircraftHover.Clear();}
@@ -784,16 +851,35 @@ const docs=()=>[document,...(window.__SAAMAN_FLOATING_DOCUMENTS__?.values()??[])
         auto& self=*static_cast<Impl*>(parameter);const HMODULE retained=self.retained;
         CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
         WNDCLASSW type{};type.hInstance=self.module;type.lpfnWndProc=Procedure;type.lpszClassName=WindowClass;type.hCursor=LoadCursorW(nullptr,IDC_ARROW);type.hbrBackground=static_cast<HBRUSH>(GetStockObject(DKGRAY_BRUSH));RegisterClassW(&type);
-        if(self.context->test){WNDCLASSW mock{};mock.hInstance=self.module;mock.lpfnWndProc=DefWindowProcW;mock.lpszClassName=L"SAAMANTestRadar";RegisterClassW(&mock);self.parent=self.testParent=CreateWindowExW(0,mock.lpszClassName,L"Test radar",WS_OVERLAPPEDWINDOW,0,0,1200,1000,nullptr,nullptr,self.module,nullptr);GetClientRect(self.parent,&self.radar);}
+        if(self.context->test){WNDCLASSW mock{};mock.hInstance=self.module;mock.lpfnWndProc=DefWindowProcW;mock.lpszClassName=L"SAAMANTestRadar";RegisterClassW(&mock);self.parent=self.testParent=CreateWindowExW(0,mock.lpszClassName,L"Test radar",WS_OVERLAPPEDWINDOW,0,0,1200,1000,nullptr,nullptr,self.module,nullptr);GetClientRect(self.parent,&self.reportedRadar);self.radar=self.visibleRadar=self.reportedRadar;}
 
         WNDCLASSW observer{};observer.hInstance=self.module;observer.lpfnWndProc=UiObserver;observer.lpszClassName=L"SAAMANHostUiObserver";RegisterClassW(&observer);
         self.uiObserver=CreateWindowExW(0,observer.lpszClassName,L"SAAMAN host UI observer",0,0,0,0,0,HWND_MESSAGE,nullptr,self.module,&self);SetTimer(self.uiObserver,1,self.context->sdkSurfaces?16:100,nullptr);
         MSG msg{};PeekMessageW(&msg,nullptr,WM_USER,WM_USER,PM_NOREMOVE);SetEvent(self.ready);
         while(GetMessageW(&msg,nullptr,0,0)>0){
-            if(!msg.hwnd&&msg.message==AttachMessage){std::unique_ptr<Attachment> data(reinterpret_cast<Attachment*>(msg.lParam));self.parent=data->parent;self.radar=data->radar;for(const auto& window:self.windows)if(!window->auth&&window->hwnd&&GetParent(window->hwnd)!=self.parent){window->hostOcclusion.Bind(self.parent);SetParent(window->hwnd,self.parent);}self.EnsureBackground();}
-            else if(!msg.hwnd&&(msg.message==ShowMessage||msg.message==ToggleMessage)){const bool supervisor=msg.wParam!=0;std::shared_ptr<Window> existing;
+            if(!msg.hwnd&&msg.message==AttachMessage){
+                std::unique_ptr<Attachment> data(reinterpret_cast<Attachment*>(msg.lParam));
+                if(!IsWindow(data->parent))continue;
+                self.parent=data->parent;self.reportedRadar=data->reportedRadar;self.radar=data->radar;self.visibleRadar=data->visibleRadar;
+                for(const auto& window:self.windows)if(!window->auth&&window->hwnd){
+                    if(GetParent(window->hwnd)!=self.parent){window->hostOcclusion.Bind(self.parent);SetParent(window->hwnd,self.parent);}
+                    window->FitRadar();
+                }
+                self.EnsureBackground();
+            }
+            else if(!msg.hwnd&&(msg.message==ShowMessage||msg.message==ToggleMessage||msg.message==ResetLayoutMessage)){
+                if(!IsWindow(self.parent))continue;
+                self.radar=ClientRadarBounds(self.parent,self.reportedRadar);
+                self.visibleRadar=VisibleRadarBounds(self.parent,self.radar,self.context->test);
+                const bool supervisor=msg.wParam!=0;std::shared_ptr<Window> existing;
                 for(const auto& window:self.windows)if(!window->auth&&!window->floating&&window->supervisor==supervisor&&!window->destroying){existing=window;break;}
-                if(existing){const bool show=msg.message!=ToggleMessage||!self.visible[supervisor?1:0].load();self.visible[supervisor?1:0].store(show);if(show&&existing->supervisor&&existing->browser)existing->browser->Reload();existing->Present(show);}
+                if(existing){
+                    if(msg.message==ResetLayoutMessage)existing->FitRadar(true);
+                    const bool show=msg.message!=ToggleMessage||!self.visible[supervisor?1:0].load();
+                    self.visible[supervisor?1:0].store(show);
+                    if(show&&existing->supervisor&&existing->browser)existing->browser->Reload();
+                    existing->Present(show);
+                }
                 else{auto window=std::make_shared<Window>(self,supervisor);self.windows.push_back(window);window->Create();}
             }else if(!msg.hwnd&&msg.message==InputMessage){std::unique_ptr<Json> input(reinterpret_cast<Json*>(msg.lParam));if(input->value("window",0u)==0xFFFFFFFFu&&self.coordination){if(input->value("button",0)==0)self.coordination->Pointer(self.parent,{input->at("x").get<int>(),input->at("y").get<int>()},input->value("type",std::string()));self.SyncCoordination();}else for(const auto& window:self.windows)if(window->surfaceId==input->value("window",0u)){window->DispatchInput(*input);break;}}
             else if(!msg.hwnd&&msg.message==EditMessage){std::unique_ptr<Json> input(reinterpret_cast<Json*>(msg.lParam));for(const auto& window:self.windows)if(window->surfaceId==input->value("window",0u)&&window->browser&&!window->destroying){window->browser->ExecuteScript(Wide("window.__SAAMAN_SDK_EDIT__?.("+input->dump()+")").c_str(),nullptr);window->surfaceDirty=true;break;}}
@@ -814,12 +900,20 @@ const docs=()=>[document,...(window.__SAAMAN_FLOATING_DOCUMENTS__?.values()??[])
 Host::Host(HINSTANCE module,std::shared_ptr<Context> context):impl(std::make_unique<Impl>(module,std::move(context))){}
 Host::~Host()=default;
 void Host::Show(bool supervisor){PostThreadMessageW(impl->threadId,ShowMessage,supervisor?1:0,0);}
+void Host::ResetLayout(){PostThreadMessageW(impl->threadId,ResetLayoutMessage,0,0);}
 void Host::Hide(){PostThreadMessageW(impl->threadId,HideMessage,0,0);}
 void Host::Pulse(){PostThreadMessageW(impl->threadId,PulseMessage,0,0);}
 void Host::Attach(HWND parent,RECT radar){
-    if(!IsWindow(parent)||radar.right<=radar.left||radar.bottom<=radar.top)return;
-    std::lock_guard lock(impl->binding);if(impl->requestedParent==parent&&memcmp(&impl->requestedRadar,&radar,sizeof(radar))==0)return;
-    impl->requestedParent=parent;impl->requestedRadar=radar;auto* data=new Attachment{parent,radar};if(!PostThreadMessageW(impl->threadId,AttachMessage,0,reinterpret_cast<LPARAM>(data)))delete data;
+    if(!IsWindow(parent)||IsRectEmpty(&radar))return;
+    const auto clientRadar=ClientRadarBounds(parent,radar);
+    const Attachment next{parent,radar,clientRadar,VisibleRadarBounds(parent,clientRadar,impl->context->test),GetSystemMetrics(SM_CMONITORS)};
+    std::lock_guard lock(impl->binding);
+    const auto& prior=impl->requestedAttachment;
+    if(prior.parent==parent&&prior.monitorCount==next.monitorCount&&EqualRect(&prior.reportedRadar,&next.reportedRadar)&&EqualRect(&prior.radar,&next.radar)&&EqualRect(&prior.visibleRadar,&next.visibleRadar))return;
+    auto data=std::make_unique<Attachment>(next);
+    if(PostThreadMessageW(impl->threadId,AttachMessage,0,reinterpret_cast<LPARAM>(data.get()))){
+        data.release();impl->requestedAttachment=next;
+    }
 }
 void Host::Toggle(bool supervisor){PostThreadMessageW(impl->threadId,ToggleMessage,supervisor?1:0,0);}
 bool Host::IsVisible(bool supervisor)const{return impl->visible[supervisor?1:0].load();}

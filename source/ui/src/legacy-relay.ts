@@ -4,6 +4,7 @@ import {isTowerCallsign,canSequenceEssa} from './callsign-identity'
 import {APPLICATION_BUILD} from './build'
 import {sequencerVersionWarning} from './sequencer-version'
 import {publicationAge,type PublicationTiming} from './shared-clock'
+import {producerWaitReason,type ProducerInputs} from './shared-relay'
 type Send=(method:string,path:string,body?:any,timing?:(value:PublicationTiming)=>void)=>Promise<any>
 type Receipt={digest:string;ok:boolean;message:string}
 type Envelope={protocol:'saaman-legacy-1';epoch:string;revision:number;owner:string;instanceId:string;lease:string;settingsRevision:number;settings:Record<string,unknown>;checkpoint:any;receipts:Record<string,Receipt>;publication:string;publishedAt:number;engineVersion?:string;counterReset?:{revision:number;publication:string;checkpointAt:number;at:number}}
@@ -34,6 +35,8 @@ export class LegacyRelay {
     private reportedAt=Number.NEGATIVE_INFINITY
     private knownVersions:unknown[]=[]
     private receiptTiming:{publication:string;at:number;age:number}|undefined
+    private producerInputs?:ProducerInputs
+    private producerWarning=''
     constructor(private deps:{network:string;instanceId:string;send:Send;callsign:()=>string;cid:()=>number|null;supervisor:(callsign:string,claimedCid?:number)=>Promise<boolean>;editorOnly?:boolean;now?:()=>number;elapsed?:()=>number;requestId?:()=>string}){
         this.room=`/aman/${deps.network}/ESSA`;this.state=this.empty()
     }
@@ -44,6 +47,20 @@ export class LegacyRelay {
         return sample&&sample.publication===this.state.publication?sample.age+Math.max(0,this.elapsed()-sample.at):undefined
     }
     private age(){return this.serverPublicationAge()??this.now()-this.state.publishedAt}
+    setProducerInputs(inputs:ProducerInputs){this.producerInputs=inputs}
+    private ownsPublication(){
+        return this.state.owner===this.callsign&&this.state.instanceId===this.deps.instanceId&&this.state.checkpoint?.snapshot?.source===this.callsign
+    }
+    private producerWait(){
+        if(!this.producerInputs||this.ownsPublication())return
+        const age=this.age()
+        return producerWaitReason(this.producerInputs,age>=0&&age<30000?this.state.checkpoint?.snapshot:undefined)
+    }
+    private waitForProducer(reason:string){
+        this.producerWarning=reason;this.role='editor'
+        if(!this.state.checkpoint)fail(reason,503)
+        return this.snapshot()
+    }
     private rememberPublicationTime(publication:string,timing?:PublicationTiming){
         if(!publication)return
         const age=publicationAge(timing?.publicationAgeMs)
@@ -101,7 +118,7 @@ export class LegacyRelay {
         const revisionGeneration=JSON.stringify(reset&&Number.isSafeInteger(reset.revision)&&Number.isFinite(reset.at)&&typeof reset.publication==='string'?
             [s.epoch,reset.at,reset.revision,reset.publication]:[s.epoch])
         return {epoch:s.epoch,revision:s.revision,revisionGeneration,role,authority:this.authority(),settingsRevision:s.settingsRevision,settings:copy(s.settings),checkpoint:copy(checkpoint),updated:s.publishedAt,
-            sequencerWarning:sequencerVersionWarning(this.reportedOwner||s.owner,this.reportedVersion??s.engineVersion,[APPLICATION_BUILD.replace(/^SAAMAN /,''),...this.knownVersions]),
+            sequencerWarning:this.producerWarning||sequencerVersionWarning(this.reportedOwner||s.owner,this.reportedVersion??s.engineVersion,[APPLICATION_BUILD.replace(/^SAAMAN /,''),...this.knownVersions]),
             checkpointRecovery:this.recovery,stale:this.unavailable||!checkpoint||this.age()>=30000,publicationAgeMs:this.serverPublicationAge(),
             ...(role==='sequencer'?{lease:s.lease,preserveRunwayPlan:this.preserveRunwayPlan}:{}),results:[...this.results.values()]}
     }
@@ -147,7 +164,15 @@ export class LegacyRelay {
     }
     private async poll(body:any){
         this.callsign=body.callsign;this.observer=body.observer===true;this.proxy=this.deps.editorOnly===true||body.proxy===true
-        if(this.observer||this.proxy||!canSequenceEssa(this.callsign)){await this.read();this.role=this.observer?'observer':'editor';return this.snapshot()}
+        if(this.observer||this.proxy||!canSequenceEssa(this.callsign)){this.producerWarning='';await this.read();this.role=this.observer?'observer':'editor';return this.snapshot()}
+        if(this.producerInputs&&!this.ownsPublication()){
+            // A vote from ESSA_E_APP can preempt the current owner immediately.
+            // Read the room first and stay outside the election until ready.
+            if(!this.state.checkpoint||this.producerWarning||this.producerWait())await this.read()
+            const wait=this.producerWait()
+            if(wait)return this.waitForProducer(wait)
+        }
+        this.producerWarning=''
         // Empty role forces an immediate answer; the API's normal long poll is 20 s.
         let timing:PublicationTiming|undefined
         const out=await this.deps.send('POST',this.room+'/poll',{callsign:this.callsign,role:'',version:body.revision||0,cmdAfter:0,engineVersion:body.engine?.version},value=>{timing=value})
@@ -191,6 +216,10 @@ export class LegacyRelay {
         while(this.results.size>1000)this.results.delete(this.results.keys().next().value!)
         if(this.role==='sequencer'){
             if(this.state.owner===this.callsign&&this.state.instanceId&&this.state.instanceId!==this.deps.instanceId&&this.age()<8000)fail('Another SAAMAN instance is using this EuroScope callsign')
+            // A newer checkpoint can arrive between the read and the vote.
+            // Hold it without calculating, and retry from read-only polling.
+            const wait=this.producerWait()
+            if(wait)return this.waitForProducer(wait)
             if(this.state.owner!==this.callsign||this.state.instanceId!==this.deps.instanceId||!this.state.lease){this.state.owner=this.callsign;this.state.instanceId=this.deps.instanceId;this.state.lease=this.id()}
         }
         const commands=this.role==='sequencer'?await this.commands(out.commands||[]):[]
@@ -224,7 +253,7 @@ export class LegacyRelay {
     private async command(body:any){
         if(body.epoch!==this.state.epoch)fail('Shared sequence changed; reload and retry')
         const command=this.deps.editorOnly&&body.cmd?.op==='plan'?{...body.cmd,takeSequencer:undefined}:body.cmd
-        const takeSequencer=!this.deps.editorOnly&&command?.op==='plan'&&command.takeSequencer===true&&canSequenceEssa(body.callsign)&&this.state.owner!==body.callsign
+        const takeSequencer=!this.deps.editorOnly&&!this.producerWarning&&command?.op==='plan'&&command.takeSequencer===true&&canSequenceEssa(body.callsign)&&this.state.owner!==body.callsign
         if(takeSequencer){
             let supported=false
             try{supported=(await this.deps.send('GET','/aman/capabilities'))?.runwayHandover===1}
@@ -266,7 +295,7 @@ export class LegacyRelay {
         if(path.endsWith('/command'))return this.command(body)
         if(path.endsWith('/supervision'))return this.supervision()
         if(path.endsWith('/settings'))return this.settings(body)
-        if(path.endsWith('/leave')){if(!this.deps.editorOnly&&!this.observer&&!this.proxy&&canSequenceEssa(body.callsign))return this.deps.send('POST',this.room+'/leave',{callsign:body.callsign});return {left:true}}
+        if(path.endsWith('/leave')){if(!this.deps.editorOnly&&!this.observer&&!this.proxy&&!this.producerWarning&&canSequenceEssa(body.callsign))return this.deps.send('POST',this.room+'/leave',{callsign:body.callsign});return {left:true}}
         if(method==='PUT')return this.publish(body)
         fail('Unsupported legacy AMAN operation',400)
     }
